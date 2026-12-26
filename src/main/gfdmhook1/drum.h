@@ -1,7 +1,52 @@
 #ifndef GFDMHOOK1_DRUM_H
 #define GFDMHOOK1_DRUM_H
 
+#include <stdbool.h>
 #include <stdint.h>
+
+/* Only the six pad actions participate, never START, navigation or system
+   switches. The async reader and game queries share the input lock. */
+struct gfdm_drum_latch {
+    uint32_t sampled;
+    uint32_t reported;
+    uint32_t pending;
+    uint64_t pressed_at[6];
+};
+
+static inline uint32_t gfdm_drum_sample(
+    struct gfdm_drum_latch *latch, uint32_t state, bool consume,
+    uint64_t now, uint64_t lifetime)
+{
+    static const uint32_t pads[] = {
+        1u << 10, 1u << 12, 1u << 14, 1u << 16, 1u << 18, 1u << 22};
+    const uint32_t mask = pads[0] | pads[1] | pads[2] | pads[3] |
+        pads[4] | pads[5];
+    uint32_t current = state & mask;
+    uint32_t rising = current & ~latch->sampled;
+
+    latch->sampled = current;
+    if (rising || (consume && latch->pending)) {
+        for (unsigned int i = 0; i < 6; i++) {
+            if (rising & pads[i]) {
+                /* Keep at most one undelivered strike per pad. */
+                latch->pressed_at[i] = now;
+                latch->pending |= pads[i];
+            } else if (consume && now - latch->pressed_at[i] > lifetime) {
+                latch->pending &= ~pads[i];
+            }
+        }
+    }
+    if (!consume)
+        return state;
+
+    /* sys_input_update derives rising = current & ~previous. If an entire
+       release and retrigger fit between game reads, expose the low sample
+       first and keep that pad pending for the next bank-0 read. */
+    latch->reported = (current | latch->pending) &
+        ~(latch->reported & latch->pending);
+    latch->pending &= ~latch->reported;
+    return (state & ~mask) | latch->reported;
+}
 
 /* DM uses bank 0 for pads/START and bank 1 for menu navigation. */
 static inline uint32_t gfdm_drum_input(uint32_t state, int bank)

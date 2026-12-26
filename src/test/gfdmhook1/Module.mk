@@ -18,6 +18,10 @@ src_gfdm-cardio-test := cardio-test.c
 libs_gfdm-cardio-test := util
 ldflags_gfdm-cardio-test := -lhid -lsetupapi
 
+testexes += gfdm-timing-test
+srcdir_gfdm-timing-test := src/test/gfdmhook1
+src_gfdm-timing-test := timing-test.c
+
 testexes += gfdm-guitar-test
 srcdir_gfdm-guitar-test := src/test/gfdmhook1
 src_gfdm-guitar-test := guitar-test.c

@@ -34,6 +34,9 @@ void midi_state_message(struct midi_state *state, uint32_t message)
             note = &state->notes[index];
             note->held = (status & 0xF0) == 0x90 && value != 0;
             if (note->held) {
+                if (!note->pressed && note->pending == 0) {
+                    state->active[state->nactive++] = (uint16_t) index;
+                }
                 if (note->pending < MIDI_PENDING_LIMIT) {
                     note->pending++;
                 } else {
@@ -43,6 +46,11 @@ void midi_state_message(struct midi_state *state, uint32_t message)
             break;
         case 0xB0:
             if (key == 120 || key == 123) {
+                for (unsigned int i = state->nactive; i > 0; i--) {
+                    if (state->active[i - 1] / MIDI_KEYS == channel) {
+                        state->active[i - 1] = state->active[--state->nactive];
+                    }
+                }
                 memset(
                     &state->notes[channel * MIDI_KEYS],
                     0,
@@ -68,8 +76,9 @@ void midi_state_poll(
     unsigned int i;
     struct midi_note *note;
 
-    for (i = 0; i < MIDI_NOTES; i++) {
-        note = &state->notes[i];
+    /* Walk backwards so a swap with the last entry never polls it twice. */
+    for (i = state->nactive; i > 0; i--) {
+        note = &state->notes[state->active[i - 1]];
         if (note->pressed) {
             if ((!capture && note->pending != 0) ||
                 (now >= note->deadline &&
@@ -83,6 +92,10 @@ void midi_state_poll(
                    the GFDM P3IO polling path, so do not add a frame of delay.
                  */
                 note->deadline = now + (capture ? 20 : 2);
+                if (note->pending == 0) {
+                    /* A later Note On still observes this gap deadline. */
+                    state->active[i - 1] = state->active[--state->nactive];
+                }
             }
         } else if (
             (!note->gap || now >= note->deadline) && note->pending != 0) {

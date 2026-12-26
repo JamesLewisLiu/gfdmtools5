@@ -58,10 +58,19 @@ static void io_thread_proc_add_device(const char *dev_node)
 
 static void io_thread_proc_init(void)
 {
+    HANDLE cp;
     const char *dev_node;
     struct dev_list devs;
 
-    io_thread_cp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    cp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    if (cp == NULL) {
+        log_warning(
+            "Creating USB completion port failed: %08x",
+            (unsigned int) GetLastError());
+        return;
+    }
+    /* The message thread may already be receiving hotplug notifications. */
+    InterlockedExchangePointer(&io_thread_cp, cp);
 
     dev_list_init(&devs, &hid_guid);
 
@@ -87,14 +96,18 @@ static void io_thread_proc_main_loop(void)
     struct hid_stub *stub;
     struct io_thread_msg *msg;
     BOOL ok;
+    DWORD error;
 
     for (;;) {
+        /* Device reports, hotplug commands and STOP all wake this port.
+           Polling it with a zero timeout and sleeping on an empty queue
+           delayed the first report after every idle interval. */
         ok = GetQueuedCompletionStatus(
-            io_thread_cp, &nbytes, (ULONG_PTR *) &ctx, &p_ovl, 0);
+            io_thread_cp, &nbytes, (ULONG_PTR *) &ctx, &p_ovl, INFINITE);
+        error = ok ? ERROR_SUCCESS : GetLastError();
 
         if (p_ovl != NULL) {
-            /* An I/O completed (depending on the value of `ok' either
-               successfuly or not), either way dispatch the completion event */
+            /* Failed transfers still carry the device's OVERLAPPED. */
 
             stub = (struct hid_stub *) ctx;
 
@@ -102,11 +115,10 @@ static void io_thread_proc_main_loop(void)
 
             if (!ok) {
                 log_warning(
-                    "Async IO returned failure: %08x",
-                    (unsigned int) GetLastError());
+                    "Async IO returned failure: %08x", (unsigned int) error);
                 hid_stub_detach(stub);
             } else {
-                ok = hid_stub_handle_completion(stub, p_ovl, nbytes);
+                hid_stub_handle_completion(stub, p_ovl, nbytes);
             }
 
             hid_mgr_unlock();
@@ -124,20 +136,15 @@ static void io_thread_proc_main_loop(void)
                 SetEvent(msg->barrier);
             }
 
-        } else if (GetLastError() == WAIT_TIMEOUT) {
-            /* Failure, but a benign one: timeout due to no event.
-               I don't exactly know why, but we need to back off here for a bit
-               or we end up soaking the CPU (in kernel mode...). It's probably
-               a bemanitools bug instead of an NT deficiency but I'll have to
-               track down the root cause later. */
-
-            Sleep(1);
+        } else if (error == ERROR_ABANDONED_WAIT_0 ||
+                   error == ERROR_INVALID_HANDLE) {
+            /* Shutdown closed the port after a failed STOP post. */
+            break;
         } else {
-            /* Otherwise idk what's going on */
-
+            /* Back off only on a failed wait, never on an idle port. */
             log_warning(
-                "Spurious wakeup in I/O mux: %08x",
-                (unsigned int) GetLastError());
+                "USB completion wait failed: %08x", (unsigned int) error);
+            Sleep(10);
         }
     }
 }
@@ -145,7 +152,6 @@ static void io_thread_proc_main_loop(void)
 static void io_thread_proc_fini(void)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-    CloseHandle(io_thread_cp);
 
     log_misc("USB I/O thread shutting down");
 }
@@ -159,9 +165,10 @@ static int io_thread_proc(void *param)
     io_thread_proc_init();
     SetEvent(barrier);
 
-    io_thread_proc_main_loop();
-
-    io_thread_proc_fini();
+    if (io_thread_cp != NULL) {
+        io_thread_proc_main_loop();
+        io_thread_proc_fini();
+    }
 
     return 0;
 }
@@ -181,25 +188,56 @@ void io_thread_init(void)
 void io_thread_add_device(const char *dev_node)
 {
     struct io_thread_msg msg;
+    HANDLE cp;
+
+    cp = InterlockedCompareExchangePointer(&io_thread_cp, NULL, NULL);
+    if (cp == NULL) {
+        /* The initial device scan runs after publishing the port. */
+        return;
+    }
 
     msg.cmd = IO_THREAD_CMD_ADD_DEVICE;
     msg.dev_node = dev_node;
     msg.barrier = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (msg.barrier == NULL) {
+        log_warning(
+            "Creating USB hotplug barrier failed: %08x",
+            (unsigned int) GetLastError());
+        return;
+    }
 
-    PostQueuedCompletionStatus(io_thread_cp, 0, (uintptr_t) &msg, NULL);
-
-    WaitForSingleObject(msg.barrier, INFINITE);
+    if (PostQueuedCompletionStatus(cp, 0, (uintptr_t) &msg, NULL)) {
+        WaitForSingleObject(msg.barrier, INFINITE);
+    } else {
+        log_warning(
+            "Posting USB hotplug failed: %08x", (unsigned int) GetLastError());
+    }
     CloseHandle(msg.barrier);
 }
 
 void io_thread_fini(void)
 {
     struct io_thread_msg msg;
+    bool posted = false;
 
     msg.cmd = IO_THREAD_CMD_STOP;
 
-    PostQueuedCompletionStatus(io_thread_cp, 0, (uintptr_t) &msg, NULL);
+    if (io_thread_cp != NULL) {
+        posted = PostQueuedCompletionStatus(
+            io_thread_cp, 0, (uintptr_t) &msg, NULL);
+        if (!posted) {
+            /* Wake a blocked worker even if the STOP packet could not be
+               queued. The message thread has already joined at this point. */
+            log_warning(
+                "Posting USB stop failed: %08x", (unsigned int) GetLastError());
+            CloseHandle(io_thread_cp);
+        }
+    }
 
     thread_join(io_thread_id, NULL);
     thread_destroy(io_thread_id);
+    if (posted) {
+        CloseHandle(io_thread_cp);
+    }
+    io_thread_cp = NULL;
 }

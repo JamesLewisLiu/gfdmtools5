@@ -41,6 +41,7 @@ src_gfdmhook1 := \
     power.c \
     profile.c \
     storage.c \
+    timing.c \
 
 ifeq ($(GFDM_MOD),1)
 libs_gfdmhook1 += gfdm-mod-codec

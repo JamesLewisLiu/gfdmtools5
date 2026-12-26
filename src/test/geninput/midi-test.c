@@ -28,6 +28,7 @@ static MMRESULT close_error;
 static unsigned int opens;
 static unsigned int closes;
 static uint64_t test_now;
+static unsigned int clock_reads;
 static HANDLE enumeration_entered;
 static HANDLE enumeration_release;
 
@@ -144,6 +145,7 @@ static MMRESULT WINAPI test_close(HMIDIIN handle)
 
 static ULONGLONG WINAPI test_tick(void)
 {
+    clock_reads++;
     return test_now;
 }
 
@@ -170,6 +172,7 @@ static BOOL WINAPI test_frequency(LARGE_INTEGER *frequency)
 
 static BOOL WINAPI test_counter(LARGE_INTEGER *counter)
 {
+    clock_reads++;
     counter->QuadPart = test_now * 10000;
     return TRUE;
 }
@@ -279,6 +282,48 @@ static void test_protocol(void)
         "bounds");
 }
 
+static void test_active_notes(void)
+{
+    struct midi_state state;
+    unsigned int i;
+
+    midi_state_reset(&state);
+    /* Fill every slot, interleaving channels to exercise swapped entries. */
+    for (i = 0; i < MIDI_NOTES; i++) {
+        unsigned int channel = i % MIDI_CHANNELS;
+        unsigned int key = i / MIDI_CHANNELS;
+        midi_state_message(&state, 0x007F0090 | channel | (key << 8));
+    }
+    assert(state.nactive == MIDI_NOTES);
+    midi_state_message(&state, 0x007F7F9F);
+    assert(state.nactive == MIDI_NOTES);
+    midi_state_message(&state, 0x000078B0);
+    midi_state_message(&state, 0x00007BB9);
+    assert(state.nactive == MIDI_NOTES - 2 * MIDI_KEYS);
+    midi_state_message(&state, 0x007F4099);
+    midi_state_poll(&state, 0, true, false);
+    for (i = 0; i < MIDI_NOTES; i++) {
+        unsigned int channel = i / MIDI_KEYS;
+        bool on = (channel != 0 && channel != 9) || i == 9 * MIDI_KEYS + 64;
+        assert(midi_state_value(&state, i) == on);
+    }
+    midi_state_poll(&state, 20, true, false);
+    assert(state.nactive == 1 && state.active[0] == MIDI_NOTES - 1);
+    /* A retired note's gap still applies when it is reactivated. */
+    midi_state_message(&state, 0x007F4099);
+    midi_state_poll(&state, 21, true, false);
+    assert(!midi_state_value(&state, 9 * MIDI_KEYS + 64));
+    midi_state_poll(&state, 22, true, false);
+    assert(midi_state_value(&state, 9 * MIDI_KEYS + 64));
+    assert(midi_state_value(&state, MIDI_NOTES - 1));
+    midi_state_poll(&state, 42, true, false);
+    assert(state.nactive == 0);
+    midi_state_message(&state, 0x007F4099);
+    midi_state_message(&state, 0xFF);
+    assert(state.nactive == 0);
+    puts("PASS: full note set, channel resets, retrigger gaps and retirement");
+}
+
 static void test_mapping_and_capture(void)
 {
     unsigned int previous_requests = timer_requests;
@@ -293,12 +338,27 @@ static void test_mapping_and_capture(void)
     hid_mgr_init();
     midi_init();
     midi_drum = true;
+    clock_reads = 0;
+    midi_poll();
+    assert(clock_reads == 0);
     midi_scan();
     assert(opens == 2);
     assert(timer_requests == previous_requests + 1);
     midi_scan();
     assert(opens == 2);
     assert(timer_requests == previous_requests + 1);
+    test_now = 0;
+    send_message(0, MIM_DATA, 0x007F04B9);
+    midi_poll();
+    assert(clock_reads == 0);
+    send_message(0, MIM_DATA, 0x007F3C99);
+    send_message(1, MIM_DATA, 0x007F3C99);
+    midi_poll();
+    assert(clock_reads == 1);
+    midi_set_capture(true);
+    midi_set_capture(false);
+    midi_poll();
+    assert(clock_reads == 1);
     stub = hid_mgr_get_named_stub("midi:interface:test-interface-0");
     mapper = mapper_impl_create();
     memset(&action, 0, sizeof(action));
@@ -531,6 +591,7 @@ int main(void)
 {
     test_low_latency();
     test_protocol();
+    test_active_notes();
     test_mapping_and_capture();
     test_failures_and_async();
     test_legacy_identity_and_labels();

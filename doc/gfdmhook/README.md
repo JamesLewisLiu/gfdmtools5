@@ -108,6 +108,17 @@ The same compact left/right bit positions have separate meanings in those
 banks. The hook keeps them separate for all V4-V8 builds, including layered
 mode. Existing mapper action indices and binding files remain compatible.
 
+The asynchronous JAMMA reader observes pad transitions between game reads.
+For each of the six DM pads the hook remembers one undelivered press for up
+to 50 ms. Only a bank 0 read can consume it. If a release and a new press
+both occurred while the last reported level was high, the next read reports
+low and the following read can report the new press. Held pads do not repeat.
+Multiple strikes on a single pad within a read interval can still coalesce.
+A retrigger that needs a low sample can be delivered one update later than
+another pad struck at the same time. A pulse missed by every sampler cannot
+be recovered. The hook does not change judgement windows, offsets, chart
+timing or the audio clock. GF, menu and system buttons retain level polling.
+
 Naive uses Windows logical virtual-key codes. Dedicated arrow, Home/End,
 Page Up/Down and Insert/Delete keys keep extended navigation identities in
 both metadata and displayed names, even if the keyboard layout returns a
@@ -239,8 +250,18 @@ all remaining coins; subsequent reads return zero until another insertion.
 Both APIs share the consumption cursor. P3IO retains the separate cumulative
 16-bit board count, so consuming game credit cannot make that counter drop.
 Other regions/revisions may require different security codes and EA3 identities.
-P3IO JAMMA reads yield for one millisecond before sampling. The native
-asynchronous reader relies on a blocking hardware interrupt read; completing
+
+## Frame pacing and input sampling
+
+OpenGL uses absolute performance-counter deadlines, including fractional
+ticks, with an independent high-resolution waitable timer where available.
+Small wake-up errors do not accumulate. A miss beyond 1/8 frame or 2 ms,
+whichever is smaller, restarts the schedule to avoid catch-up bursts.
+The final 0.75 ms is reserved for a short spin on the high-resolution path.
+The legacy fallback uses Sleep and a 2 ms guard.
+
+P3IO JAMMA reads request a separate one millisecond wait before sampling.
+The native asynchronous reader relies on a blocking interrupt read. Completing
 every emulated read immediately otherwise spins and contends with game input
 consumers. This wait is outside the input lock and independent of the graphics
 frame rate limit.
@@ -248,6 +269,18 @@ Keep `gfx.frame_rate_limit=60` for normal play. A value of zero disables the
 OpenGL limiter and can make frame-driven game logic run too fast once input
 polling no longer limits performance; `gfx.forced_refresh_rate` alone does not
 limit the OpenGL presentation rate.
+
+For a one-run check add `-p timing.stats=true` to the game launcher. Every
+300 main-window swaps the console reports mean and maximum intervals after
+SwapBuffers, the count over 25 ms, and the JAMMA worker wake count and
+maximum gap. Startup, loading, pauses and window switches are included.
+These are process measurements, not display scan-out or hit latency.
+Statistics default to off. Leave `-Y` off when comparing timings.
+
+USB HID reports now wake the completion-port worker directly. MIDI polling
+visits active notes only and skips the clock read when all ports are idle.
+
+## Display and configuration
 
 The GFDM page in `config.exe` displays the selected version/mode configuration
 filename. It recognizes the package's versioned launcher, then the unique matching
@@ -330,7 +363,7 @@ with a release phase of at least 2 ms to keep distinct edges. Binding capture
 retains its full 20 ms high/low phases for its 17 ms sampling timer. Pulse
 timing uses QueryPerformanceCounter, avoiding coarse GetTickCount64 deadlines.
 After a MIDI port starts, the backend requests 1 ms timer resolution to improve
-the existing input worker's Sleep(1) cadence, and releases that request at
+fallback sleep granularity, and releases that request at
 shutdown. Scheduler, driver and game-frame delays still apply; this is not a
 guarantee of 1 ms end-to-end latency. Very fast bursts can still queue; the queue is bounded
 and overflow is logged. These timings require real controller/game validation

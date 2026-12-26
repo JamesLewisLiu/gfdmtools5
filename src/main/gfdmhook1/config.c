@@ -10,6 +10,7 @@
 #define PCBID_KEY "eamuse.pcbid"
 #define EAMID_KEY "eamuse.eamid"
 #define MCODE_KEY "security.mcode"
+#define TIMING_STATS_KEY "timing.stats"
 #define KEYBOARD_KEY "input.keyboard"
 #define MODS_KEY "mods.enabled"
 #define CARDIO_KEY "cardio.enabled"
@@ -81,6 +82,8 @@ void gfdmhook1_config_init(struct cconfig *config, const char *default_mcode)
         KEYBOARD_KEY,
         false,
         "enable the default keyboard-to-panel mapping");
+    cconfig_util_set_bool(config, TIMING_STATS_KEY, false,
+        "periodically report presentation intervals and input sampling");
     cconfig_util_set_int(
         config,
         FULLSCREEN_KEY,
@@ -133,6 +136,7 @@ void gfdmhook1_config_get(
         security_mcode_parse(default_mcode, &out->mcode);
     }
 
+    cconfig_util_get_bool(config, TIMING_STATS_KEY, &out->timing_stats, false);
     cconfig_util_get_bool(config, KEYBOARD_KEY, &out->keyboard, false);
 #if GFDM_MOD
     cconfig_util_get_bool(config, MODS_KEY, &out->mods, true);

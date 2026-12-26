@@ -441,11 +441,19 @@ void midi_enable(const char *game_type)
 void midi_poll(void)
 {
     struct midi_device *device;
-    uint64_t now = midi_clock_ms();
+    uint64_t now = 0;
+    bool sampled = false;
 
     for (device = midi_devices; device != NULL; device = device->next) {
         EnterCriticalSection(&device->lock);
-        midi_state_poll(&device->state, now, midi_drum, midi_capture);
+        if (device->state.nactive != 0) {
+            /* Use one timestamp for all ports, including chords at time 0. */
+            if (!sampled) {
+                now = midi_clock_ms();
+                sampled = true;
+            }
+            midi_state_poll(&device->state, now, midi_drum, midi_capture);
+        }
         if (device->state.overflow) {
             log_warning("MIDI input queue overflow: %s", device->identity);
             device->state.overflow = false;
@@ -464,6 +472,7 @@ void midi_set_capture(bool capture)
         EnterCriticalSection(&device->lock);
         /* Old hits must not bind the next action in a continuous sequence. */
         memset(device->state.notes, 0, sizeof(device->state.notes));
+        device->state.nactive = 0;
         LeaveCriticalSection(&device->lock);
     }
     hid_mgr_unlock();

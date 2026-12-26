@@ -27,6 +27,9 @@ struct midi_note {
 
 struct midi_state {
     struct midi_note notes[MIDI_NOTES];
+    /* One entry for each note with a pending strike or a visible pulse. */
+    uint16_t active[MIDI_NOTES];
+    unsigned int nactive;
     uint8_t cc[MIDI_NOTES];
     uint16_t pitch[MIDI_CHANNELS];
     bool overflow;

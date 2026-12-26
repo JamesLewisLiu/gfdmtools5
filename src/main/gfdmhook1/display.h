@@ -8,6 +8,7 @@
 void gfdm_display_prepare(void);
 void gfdm_display_init(HWND window, int mode, int refresh);
 void gfdm_display_apply_hooks(void);
+bool gfdm_display_main_dc(HDC dc);
 void gfdm_display_present(HDC dc);
 
 #endif

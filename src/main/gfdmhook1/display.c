@@ -218,6 +218,11 @@ static void display_context(HDC dc)
     display_apply_rectangles();
 }
 
+bool gfdm_display_main_dc(HDC dc)
+{
+    return !display.window || WindowFromDC(dc) == display.window;
+}
+
 void gfdm_display_present(HDC dc)
 {
     RECT client;

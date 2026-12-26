@@ -199,6 +199,8 @@ static void draw(HWND win, HDC dc, bool stretch)
     glViewport(1, 2, 17, 19);
     glGetIntegerv(GL_VIEWPORT, after);
     assert(after[0] == 1 && after[1] == 2 && after[2] == 17 && after[3] == 19);
+    assert(gfdm_display_main_dc(dc));
+    assert(!gfdm_display_main_dc(helper_dc));
     gfdm_display_present(helper_dc);
     glGetIntegerv(GL_VIEWPORT, before);
     assert(!memcmp(before, after, sizeof(before)));

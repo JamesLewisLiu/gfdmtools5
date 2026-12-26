@@ -31,6 +31,7 @@
 #include "gfdmhook1/profile.h"
 #include "gfdmhook1/power.h"
 #include "gfdmhook1/storage.h"
+#include "gfdmhook1/timing.h"
 #include "geninput/input-config.h"
 #include "hook/d3d9.h"
 #include "hook/iohook.h"
@@ -47,7 +48,6 @@
 #include "util/hex.h"
 #include "util/log.h"
 #include "util/str.h"
-#include "util/time.h"
 #include "util/thread.h"
 
 #define GFDMHOOK1_INFO_HEADER \
@@ -63,7 +63,7 @@ static bool gfdm_mapper_loaded;
 static bool gfdm_is_gf;
 static const struct gfdm_profile *gfdm_profile;
 static bool gfdm_d3d9_initialized;
-static uint64_t gfdm_gl_present_time;
+static struct gfdm_drum_latch gfdm_pads;
 static uint64_t gfdm_gl_present_count;
 static DWORD gfdm_gl_present_log_time;
 static bool gfdm_gl_present_logged;
@@ -142,7 +142,7 @@ static void gfdm_apply_extio_hooks(HMODULE target);
 static void gfdm_apply_avs_hooks(HMODULE target);
 static void gfdm_apply_movie_hooks(HMODULE target);
 static void gfdm_apply_system_hooks(void);
-static uint32_t gfdm_read_input_state(void);
+static uint32_t gfdm_read_input_state(bool consume_pads);
 
 static HRESULT gfdm_d3d9_irp_handler(struct hook_d3d9_irp *irp)
 {
@@ -167,8 +167,13 @@ static BOOL(WINAPI *real_SwapBuffers)(HDC hdc);
 
 static BOOL WINAPI gfdm_SwapBuffers(HDC hdc)
 {
-    uint64_t frame_time;
+    static volatile LONG presenting;
+    BOOL result;
 
+    /* Serialize the clock owner, not unrelated concurrent GL contexts. */
+    if (!gfdm_display_main_dc(hdc) ||
+        InterlockedCompareExchange(&presenting, 1, 0))
+        return real_SwapBuffers != NULL ? real_SwapBuffers(hdc) : FALSE;
     InterlockedIncrement(&gfdm_input_frame);
     gfdm_gl_present_count++;
     if (!gfdm_gl_present_logged) {
@@ -183,27 +188,12 @@ static BOOL WINAPI gfdm_SwapBuffers(HDC hdc)
         gfdm_gl_present_log_time = GetTickCount();
     }
 
-    if (gfdm_config.frame_rate_limit > 0.0f) {
-        frame_time = (uint64_t) (1000000.0 / gfdm_config.frame_rate_limit);
-        if (gfdm_gl_present_time == 0) {
-            gfdm_gl_present_time = time_get_counter();
-        } else {
-            uint64_t dt = time_get_elapsed_us(
-                time_get_counter() - gfdm_gl_present_time);
-
-            while (dt < frame_time) {
-                if (frame_time - dt > 2000) {
-                    Sleep(1);
-                }
-                dt = time_get_elapsed_us(
-                    time_get_counter() - gfdm_gl_present_time);
-            }
-            gfdm_gl_present_time = time_get_counter();
-        }
-    }
-
+    gfdm_timing_wait_frame();
     gfdm_display_present(hdc);
-    return real_SwapBuffers != NULL ? real_SwapBuffers(hdc) : FALSE;
+    result = real_SwapBuffers != NULL ? real_SwapBuffers(hdc) : FALSE;
+    gfdm_timing_presented();
+    InterlockedExchange(&presenting, 0);
+    return result;
 }
 
 static const struct hook_symbol gfdm_gdi_syms[] = {
@@ -1138,7 +1128,7 @@ static char __cdecl gfdm_gd_dip_get_debug_dip_param(int param)
         return native_value;
     }
 
-    gfdm_read_input_state();
+    gfdm_read_input_state(false);
     EnterCriticalSection(&gfdm_input_lock);
     value = gfdm_debug_param(&gfdm_debug, param, native_value);
     index = param - 1;
@@ -1336,7 +1326,7 @@ static uint32_t gfdm_get_effector_input(unsigned int player)
     return result;
 }
 
-static uint32_t gfdm_read_input_state(void)
+static uint32_t gfdm_read_input_state(bool consume_pads)
 {
     static bool first_update = true;
     static uint32_t last_state;
@@ -1408,6 +1398,10 @@ static uint32_t gfdm_read_input_state(void)
         first_update = false;
     }
 
+    if (!gfdm_is_gf) {
+        state = gfdm_drum_sample(&gfdm_pads, state, consume_pads,
+            gfdm_timing_now(), gfdm_timing_pad_lifetime());
+    }
     LeaveCriticalSection(&gfdm_input_lock);
     return state;
 }
@@ -1425,7 +1419,7 @@ static unsigned int __cdecl gfdm_device_get_input(int player)
     uint32_t state;
     unsigned int result;
 
-    state = gfdm_read_input_state();
+    state = gfdm_read_input_state(player == 0);
     result = 0;
 
     if (state & (1u << 0)) result |= 0x08; /* SERVICE */
@@ -1469,7 +1463,7 @@ static int __cdecl gfdm_device_get_jamma_history(
         return result;
     }
 
-    state = gfdm_read_input_state();
+    state = gfdm_read_input_state(false);
 
     /* The V4 error screen consumes the TEST edge from JAMMA history. If the
        real device queue contains unrelated entries, replace it while TEST is
@@ -1532,8 +1526,8 @@ static HRESULT gfdm_read_jamma(void *ctx, uint32_t *state)
        to block. An immediately completed emulated IOCTL makes it spin at
        tens of thousands of reads per second, holding the input lock and
        starving the game thread. Yield before sampling, outside that lock. */
-    Sleep(1);
-    input = gfdm_read_input_state();
+    gfdm_timing_wait_input();
+    input = gfdm_read_input_state(false);
 
     /* P3IO's JAMMA system inputs are not the compact libdevice bits:
        bit 4 = TEST, bit 5 = COIN, bit 6 = SERVICE.  Keep the game button
@@ -1725,6 +1719,7 @@ static void gfdm_init(void)
     gfdm_bios_read_date(gfdm_bios_date);
     gfdm_codec_init();
     log_info("GFDM BIOS date: %s", gfdm_bios_date);
+    gfdm_timing_init(gfdm_config.frame_rate_limit, gfdm_config.timing_stats);
     gfdm_setup_d3d9_hooks();
     gfdm_setup_gfx_hooks();
 
@@ -1807,6 +1802,9 @@ BOOL WINAPI DllMain(HMODULE mod, DWORD reason, void *ctx)
     }
 
     if (reason == DLL_PROCESS_DETACH) {
+        /* boot_main only initializes the game. Rendering and device IO
+           continue in boot_step for the rest of the process lifetime. */
+        gfdm_timing_fini();
         gfdm_power_fini();
     }
 

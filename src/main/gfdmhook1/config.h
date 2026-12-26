@@ -16,6 +16,7 @@ struct gfdmhook1_config {
     struct security_id eamid;
     struct security_mcode mcode;
     bool keyboard;
+    bool timing_stats;
     bool cardio;
     bool mods;
     bool layered;
