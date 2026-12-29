@@ -4,7 +4,7 @@
 #include <windows.h>
 
 void ri_init(HWND hwnd);
-void ri_scan_devices(void);
+void ri_device_change(WPARAM change, HANDLE device);
 void ri_handle_msg(HRAWINPUT msg);
 void ri_fini(void);
 

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "geninput/hid.h"
+#include "geninput/hid-transfer.h"
 #include "geninput/io-thread.h"
 #include "geninput/pacdrive.h"
 
@@ -34,7 +35,7 @@ struct pac_report {
 struct pac {
     struct hid_fd super;
     HANDLE fd;
-    OVERLAPPED ovl;
+    struct hid_transfer output;
     struct pac_report io_buf;
     uint16_t leds;
 };
@@ -70,7 +71,7 @@ bool pac_open(
     HANDLE iocp,
     uintptr_t iocp_ctx)
 {
-    HIDD_ATTRIBUTES attrs;
+    HIDD_ATTRIBUTES attrs = {.Size = sizeof(attrs)};
     HANDLE fd;
     struct pac *pac;
     int i;
@@ -99,16 +100,15 @@ bool pac_open(
     pac = xcalloc(sizeof(*pac));
 
     pac->super.vptr = &pac_vtbl;
+    pac->super.vid = attrs.VendorID;
+    pac->super.pid = attrs.ProductID;
     pac->fd = fd;
 
-    CreateIoCompletionPort(fd, iocp, iocp_ctx, 0);
-
-    if (!WriteFile(fd, &pac->io_buf, sizeof(pac->io_buf), NULL, &pac->ovl) &&
-        GetLastError() != ERROR_IO_PENDING) {
-        log_warning(
-            "%s: Initial WriteFile failed: %08x",
-            dev_node,
-            (unsigned int) GetLastError());
+    if (!CreateIoCompletionPort(fd, iocp, iocp_ctx, 0) ||
+        !hid_transfer_start(
+            &pac->output, fd, &pac->io_buf, sizeof(pac->io_buf), true)) {
+        log_warning("Initial PacDrive write failed for VID_%04X PID_%04X: %08x",
+                    attrs.VendorID, attrs.ProductID, (unsigned int) GetLastError());
 
         goto write_fail;
     }
@@ -119,13 +119,14 @@ bool pac_open(
         pac_lights[i].value_max = 1;
     }
 
-    log_misc("Opened PacDrive on %s", dev_node);
+    log_misc("Opened PacDrive VID_%04X PID_%04X", attrs.VendorID, attrs.ProductID);
 
     *hid_out = &pac->super;
 
     return true;
 
 write_fail:
+    hid_transfer_fini(&pac->output, fd);
     free(pac);
 
 id_fail:
@@ -220,23 +221,15 @@ pac_handle_event(struct hid_fd *hid_fd, OVERLAPPED *ovl, size_t nbytes)
     pac->io_buf.leds_hi = HIBYTE(pac->leds);
     pac->io_buf.leds_lo = LOBYTE(pac->leds);
 
-    memset(&pac->ovl, 0, sizeof(pac->ovl));
-
-    if (!WriteFile(
-            pac->fd, &pac->io_buf, sizeof(pac->io_buf), NULL, &pac->ovl) &&
-        GetLastError() != ERROR_IO_PENDING) {
-        log_warning("WriteFile failed: %08x", (unsigned int) GetLastError());
-
-        return false;
-    }
-
-    return true;
+    return hid_transfer_start(
+        &pac->output, pac->fd, &pac->io_buf, sizeof(pac->io_buf), true);
 }
 
 static void pac_close(struct hid *hid)
 {
     struct pac *pac = containerof(hid, struct pac, super);
 
+    hid_transfer_fini(&pac->output, pac->fd);
     CloseHandle(pac->fd);
 
     free(pac);

@@ -9,7 +9,6 @@
 #include "geninput/hid.h"
 #include "geninput/hotplug.h"
 #include "geninput/io-thread.h"
-#include "geninput/ri.h"
 
 #include "util/log.h"
 
@@ -42,7 +41,7 @@ void hotplug_handle_msg(WPARAM wparam, const DEV_BROADCAST_HDR *hdr)
         return;
     }
 
-    if (hdr->dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE) {
+    if (!hdr || hdr->dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE) {
         return;
     }
 
@@ -52,9 +51,9 @@ void hotplug_handle_msg(WPARAM wparam, const DEV_BROADCAST_HDR *hdr)
         return;
     }
 
-    log_misc("HID hotplug detected: %s", dev->dbcc_name);
+    log_misc("HID arrival detected");
+    /* Raw keyboards and mice use their own WM_INPUT_DEVICE_CHANGE events. */
     io_thread_add_device(dev->dbcc_name);
-    ri_scan_devices();
 }
 
 void hotplug_fini(void)

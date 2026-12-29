@@ -17,6 +17,7 @@
 #include "geninput/hid-meta-in.h"
 #include "geninput/hid-meta-out.h"
 #include "geninput/hid.h"
+#include "geninput/hid-transfer.h"
 
 #include "util/defs.h"
 #include "util/log.h"
@@ -26,13 +27,11 @@
 struct hid_generic {
     struct hid_fd super;
 
-    char *dev_node;
-
     HANDLE fd;
     PHIDP_PREPARSED_DATA ppd;
 
-    OVERLAPPED in_ovl;
-    OVERLAPPED out_ovl;
+    struct hid_transfer input;
+    struct hid_transfer output;
 
     struct hid_generic_strings strings;
     struct hid_meta_in meta_in;
@@ -79,7 +78,7 @@ bool hid_generic_open(
     struct hid_generic *hg;
     uint32_t tlc_usage;
 
-    hg = xmalloc(sizeof(*hg));
+    hg = xcalloc(sizeof(*hg));
 
     hg->fd = CreateFile(
         dev_node,
@@ -95,8 +94,14 @@ bool hid_generic_open(
         goto open_fail;
     }
 
+    HIDD_ATTRIBUTES attrs = {.Size = sizeof(attrs)};
+    if (HidD_GetAttributes(hg->fd, &attrs)) {
+        hg->super.vid = attrs.VendorID;
+        hg->super.pid = attrs.ProductID;
+    }
     if (!HidD_GetPreparsedData(hg->fd, &hg->ppd)) {
-        log_warning("HidD_GetPreparsedData failed on dev node %s", dev_node);
+        log_warning("HidD_GetPreparsedData failed for VID_%04X PID_%04X",
+                    hg->super.vid, hg->super.pid);
 
         goto ppd_fail;
     }
@@ -108,7 +113,8 @@ bool hid_generic_open(
     tlc_usage = hid_meta_in_get_tlc_usage(&hg->meta_in);
 
     if ((tlc_usage >> 24) == 0xFF) {
-        log_misc("Skipping vendor-specific HID on dev node %s", dev_node);
+        log_misc("Skipping vendor-specific HID VID_%04X PID_%04X",
+                 hg->super.vid, hg->super.pid);
 
         goto vsp_fail;
     }
@@ -121,7 +127,8 @@ bool hid_generic_open(
 
     /* Dump diagnostics */
 
-    log_misc("Initializing generic HID on dev node %s:", dev_node);
+    log_misc("Initializing generic HID VID_%04X PID_%04X",
+             hg->super.vid, hg->super.pid);
     log_misc("... Product: %s", hg->strings.str_prod);
     log_misc("... Manufacturer: %s", hg->strings.str_manf);
     log_misc("... Device usage: %08x", hid_meta_in_get_tlc_usage(&hg->meta_in));
@@ -135,22 +142,20 @@ bool hid_generic_open(
     /* Start up input double-buffer chain by reading a report.
        We bind to the IO completion port here. */
 
-    CreateIoCompletionPort(hg->fd, iocp, iocp_ctx, 0);
+    if (!CreateIoCompletionPort(hg->fd, iocp, iocp_ctx, 0)) {
+        goto read_fail;
+    }
 
     hg->in_nbytes = hid_meta_in_get_buffer_size(&hg->meta_in);
     hg->in_buf = xmalloc(hg->in_nbytes);
 
-    memset(&hg->in_ovl, 0, sizeof(hg->in_ovl));
-
-    if (!ReadFile(hg->fd, hg->in_buf, hg->in_nbytes, NULL, &hg->in_ovl)) {
-        if (GetLastError() != ERROR_IO_PENDING) {
-            log_warning(
-                "Initial ReadFile failed: %08x: %s",
-                (unsigned int) GetLastError(),
-                dev_node);
-
-            goto read_fail;
-        }
+    if (!hid_transfer_start(
+            &hg->input, hg->fd, hg->in_buf, hg->in_nbytes, false)) {
+        log_warning(
+            "Initial HID read failed for VID_%04X PID_%04X usage=%08x: %08x",
+            hg->super.vid, hg->super.pid, (unsigned int) tlc_usage,
+            (unsigned int) GetLastError());
+        goto read_fail;
     }
 
     /* Allocate OUT report buffers, but don't start sending the reports until
@@ -165,11 +170,8 @@ bool hid_generic_open(
     hg->out_buf = xmalloc(hg->out_nbytes);
     hg->out_started = false;
 
-    memset(&hg->out_ovl, 0, sizeof(hg->out_ovl));
-
     /* (finish up and return success) */
 
-    hg->dev_node = str_dup(dev_node);
     hg->super.vptr = &hid_generic_vtbl;
 
     *out = &hg->super;
@@ -177,6 +179,7 @@ bool hid_generic_open(
     return true;
 
 read_fail:
+    hid_transfer_fini(&hg->input, hg->fd);
     free(hg->in_buf);
 
     hid_generic_strings_fini(&hg->strings);
@@ -311,20 +314,11 @@ hid_generic_set_light(struct hid *hid, size_t light_no, uint32_t intensity)
     /* Lazily start the lighting double-buffer chain (see hid_generic_init) */
 
     if (!hg->out_started && !hg->out_faulty) {
-        log_misc("Starting light output to %s", hg->dev_node);
         hid_meta_out_get_next_report(&hg->meta_out, hg->out_buf);
-
-        if (!WriteFile(
-                hg->fd, hg->out_buf, hg->out_nbytes, NULL, &hg->out_ovl)) {
-            if (GetLastError() != ERROR_IO_PENDING) {
-                log_warning(
-                    "Initial WriteFile failed: %08x: %s",
-                    (unsigned int) GetLastError(),
-                    hg->dev_node);
-                hg->out_faulty = true;
-
-                return false;
-            }
+        if (!hid_transfer_start(
+                &hg->output, hg->fd, hg->out_buf, hg->out_nbytes, true)) {
+            hg->out_faulty = true;
+            return false;
         }
 
         hg->out_started = true;
@@ -338,81 +332,34 @@ hid_generic_handle_event(struct hid_fd *hid_fd, OVERLAPPED *ovl, size_t nbytes)
 {
     struct hid_generic *hg = containerof(hid_fd, struct hid_generic, super);
 
-    if (ovl == &hg->out_ovl) {
-        /* OUT transmit ok, prepare and transmit another */
-
+    if (ovl == &hg->output.ovl) {
         hid_meta_out_get_next_report(&hg->meta_out, hg->out_buf);
-        memset(&hg->out_ovl, 0, sizeof(hg->out_ovl));
-
-        if (!WriteFile(
-                hg->fd, hg->out_buf, hg->out_nbytes, NULL, &hg->out_ovl) &&
-            GetLastError() != ERROR_IO_PENDING) {
-            log_warning(
-                "Write error %08x from \"%s\" device on dev node %s",
-                (unsigned int) GetLastError(),
-                hg->strings.str_prod,
-                hg->dev_node);
-
-            return false;
-        }
-
-    } else if (ovl == &hg->in_ovl) {
-        /* Received an IN report, dispatch it */
-
-        /* The dispatcher will swap buffers with us, i.e. it will take
-           ownership of whatever hg->current_in points to, and replace it
-           with a pointer to a fresh buffer we can use for subsequent I/O */
-
-        if (!hid_meta_in_dispatch(&hg->meta_in, &hg->in_buf, nbytes)) {
-            log_warning(
-                "Failed to process input report from \"%s\" device"
-                " on dev node %s",
-                hg->strings.str_prod,
-                hg->dev_node);
-
-            return false;
-        }
-
-        if (hg->in_buf == NULL) {
-            /* BEEP BOOP FIRMWARE PROGRAMMED BY SHITLORD DETECTED */
-            /* (ok, a less obnoxious explanation: The initial report
-               solicitation failed, so the report handler did not have a
-               valid buffer until we gave it one. This means that we have
-               to allocate one for it to work with manually). */
-
-            hg->in_buf = xmalloc(hid_meta_in_get_buffer_size(&hg->meta_in));
-        }
-
-        /* Event dispatched successfully. Kick off the next async read. */
-
-        memset(&hg->in_ovl, 0, sizeof(hg->in_ovl));
-
-        if (!ReadFile(hg->fd, hg->in_buf, hg->in_nbytes, NULL, &hg->in_ovl) &&
-            GetLastError() != ERROR_IO_PENDING) {
-            log_warning(
-                "Read error %08x from \"%s\" device on dev node %s",
-                (unsigned int) GetLastError(),
-                hg->strings.str_prod,
-                hg->dev_node);
-
-            return false;
-        }
+        return hid_transfer_start(
+            &hg->output, hg->fd, hg->out_buf, hg->out_nbytes, true);
     }
 
-    return true;
+    /* The dispatcher exchanges the report buffers. No IOCP failure path
+       should format, log or close a handle while the manager is locked. */
+    if (ovl != &hg->input.ovl || !nbytes ||
+        !hid_meta_in_dispatch(&hg->meta_in, &hg->in_buf, nbytes)) {
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    if (!hg->in_buf) {
+        hg->in_buf = xmalloc(hg->in_nbytes);
+    }
+    return hid_transfer_start(
+        &hg->input, hg->fd, hg->in_buf, hg->in_nbytes, false);
 }
 
 static void hid_generic_close(struct hid *hid)
 {
     struct hid_generic *hg = containerof(hid, struct hid_generic, super);
 
-    /* Must close the FD first. I/O might be in flight and NT could potentially
-       complete an I/O while we're freeing our buffers and completely trash our
-       process heap by doing so. */
-
+    hid_transfer_fini(&hg->input, hg->fd);
+    hid_transfer_fini(&hg->output, hg->fd);
     CloseHandle(hg->fd);
 
-    free(hg->dev_node);
     free(hg->out_buf);
     free(hg->in_buf);
     hid_meta_out_fini(&hg->meta_out);

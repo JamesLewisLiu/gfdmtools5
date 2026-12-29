@@ -14,7 +14,7 @@ python3 scripts/check-gfdm-packages.py build/normal/zip normal
 python3 scripts/check-gfdm-packages.py build/mod/zip mod
 ```
 
-The default build generates five game packages per variant, plus 19 normal and 20 MOD x86 tests under `build/{normal,mod}/bin/indep-32`.
+The default build generates five game packages per variant, plus 20 normal and 21 MOD x86 tests under `build/{normal,mod}/bin/indep-32`.
 Run `make packages` or `make tests` separately. Test EXEs run directly on Windows.
 `make build-docker` uses the same build graph. There is no x64 build target.
 Use a serial build because the inherited DLL/import-library rules can race during parallel linking.

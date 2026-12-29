@@ -301,6 +301,16 @@ maximum gap. Startup, loading, pauses and window switches are included.
 These are process measurements, not display scan-out or hit latency.
 Statistics default to off. Leave `-Y` off when comparing timings.
 
+Raw Input enumerates keyboards and mice once at startup. Subsequent changes
+add or remove only the affected handle. Windows entries without a persistent
+device name are not individually bindable. A USB controller arrival no longer
+rescans every keyboard or holds the input lock during driver discovery.
+Each USB connection has its own completion key, so late packets cannot
+disconnect a replacement device. A warning ending in 0000048f means Windows
+reported a disconnected device. The warning gives its class and VID/PID
+without the serial number. If it recurs, use those values to identify which
+physical or virtual interface is disappearing.
+
 USB HID reports wake the completion-port worker directly. Button bindings in
 the same collection share a successful decode until the report changes.
 Update geninput.dll and eamio.dll together to synchronize keypad and sensor

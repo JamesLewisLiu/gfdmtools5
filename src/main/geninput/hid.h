@@ -118,6 +118,7 @@ struct hid_fd_vtbl {
 
 struct hid_fd {
     const struct hid_fd_vtbl *vptr;
+    uint16_t vid, pid;
 };
 
 #define hid_fd_handle_completion(hid_fd, ovl, nbytes) \

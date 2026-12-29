@@ -1,3 +1,8 @@
+testexes += geninput-io-thread-test
+srcdir_geninput-io-thread-test := src/test/geninput
+src_geninput-io-thread-test := io-thread-test.c
+libs_geninput-io-thread-test := util
+
 testexes += geninput-naive-test
 
 srcdir_geninput-naive-test := src/test/geninput

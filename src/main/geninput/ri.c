@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 
 #include "geninput/hid-mgr.h"
 #include "geninput/hid.h"
@@ -9,180 +10,245 @@
 #include "util/defs.h"
 #include "util/log.h"
 #include "util/mem.h"
+#include "util/str.h"
 
+/* Only the message pump edits this table. Stubs survive disconnects so
+   stored bindings continue to refer to the same device on reconnection. */
 struct ri_handle {
-    HANDLE fake_fd;
-    struct hid_ri *hid_ri;
+    HANDLE device;
+    DWORD type;
+    struct hid_stub *stub;
+    struct hid_ri *input;
 };
 
 static struct ri_handle *ri_handles;
-static unsigned int ri_ndevs;
+static size_t ri_ndevs;
+static bool ri_data_warned;
 
-void ri_init(HWND hwnd)
+static size_t ri_find(HANDLE device)
 {
-    RAWINPUTDEVICE filter[3];
-
-    memset(filter, 0, sizeof(filter));
-
-    filter[0].usUsagePage = KBD_DEVICE_USAGE_KEYBOARD >> 16;
-    filter[0].usUsage = (uint16_t) KBD_DEVICE_USAGE_KEYBOARD;
-    filter[0].dwFlags = RIDEV_INPUTSINK;
-    filter[0].hwndTarget = hwnd;
-
-    filter[1].usUsagePage = KBD_DEVICE_USAGE_KEYPAD >> 16;
-    filter[1].usUsage = (uint16_t) KBD_DEVICE_USAGE_KEYPAD;
-    filter[1].dwFlags = RIDEV_INPUTSINK;
-    filter[1].hwndTarget = hwnd;
-
-    filter[2].usUsagePage = MOUSE_DEVICE_USAGE >> 16;
-    filter[2].usUsage = (uint16_t) MOUSE_DEVICE_USAGE;
-    filter[2].dwFlags = RIDEV_INPUTSINK;
-    filter[2].hwndTarget = hwnd;
-
-    if (!RegisterRawInputDevices(filter, lengthof(filter), sizeof(filter[0]))) {
-        log_fatal(
-            "RegisterRawInputDevices failed: %x",
-            (unsigned int) GetLastError());
+    for (size_t i = 0; i < ri_ndevs; i++) {
+        if (ri_handles[i].device == device) {
+            return i;
+        }
     }
-
-    ri_scan_devices();
+    return ri_ndevs;
 }
 
-void ri_scan_devices(void)
+static void ri_remove(size_t i)
 {
-    char *dev_node;
-    struct hid_stub *stub;
-    RAWINPUTDEVICELIST *ridl;
-    unsigned int ridl_size;
-    unsigned int size;
-    unsigned int i;
+    struct ri_handle *entry = &ri_handles[i];
 
     hid_mgr_lock();
-
-    GetRawInputDeviceList(NULL, &ri_ndevs, sizeof(*ridl));
-
-    /* Param 2 of GetRawInputDeviceList changes meaning depending on whether or
-       not param 1 is NULL */
-
-    ridl_size = sizeof(*ridl) * ri_ndevs;
-    ridl = xmalloc(ridl_size);
-
-    if (GetRawInputDeviceList(ridl, &ridl_size, sizeof(*ridl)) == -1) {
-        log_fatal("GetRawInputDeviceList data failed");
+    if (hid_stub_owns(entry->stub, (struct hid *) entry->input)) {
+        hid_stub_detach(entry->stub);
     }
-
-    ri_handles = xrealloc(ri_handles, sizeof(*ri_handles) * ri_ndevs);
-
-    for (i = 0; i < ri_ndevs; i++) {
-        ri_handles[i].fake_fd = NULL;
-        ri_handles[i].hid_ri = NULL;
-
-        size = 0;
-        GetRawInputDeviceInfo(ridl[i].hDevice, RIDI_DEVICENAME, NULL, &size);
-
-        dev_node = xmalloc(size);
-
-        if (GetRawInputDeviceInfo(
-                ridl[i].hDevice, RIDI_DEVICENAME, dev_node, &size) == -1) {
-            log_warning("GetRawInputDeviceInfo(RIDI_DEVICENAME) data failed");
-
-            goto skip;
-        }
-
-        if (size > 1 && dev_node[0] == '\\' && dev_node[1] == '?') {
-            /* WinXP (and only WinXP, not Vista or up) return device nodes
-               starting with \??\ here instead of \\?\ like every other part
-               of Windows does. I'm assuming this is a bug. */
-            dev_node[1] = '\\';
-        }
-
-        stub = hid_mgr_get_named_stub(dev_node);
-
-        /* NOTE: hid_mgr owns the ridev, not us. Raw Input devices do not
-           get destroyed until geninput shuts down, they merely cease to
-           update if the corresponding physical device is unplugged. */
-
-        if (ridl[i].dwType == RIM_TYPEKEYBOARD) {
-            ri_handles[i].fake_fd = ridl[i].hDevice;
-            kbd_create(&ri_handles[i].hid_ri, dev_node);
-
-            hid_stub_attach(stub, (struct hid *) ri_handles[i].hid_ri);
-        } else if (ridl[i].dwType == RIM_TYPEMOUSE) {
-            ri_handles[i].fake_fd = ridl[i].hDevice;
-            mouse_create(&ri_handles[i].hid_ri, dev_node);
-
-            hid_stub_attach(stub, (struct hid *) ri_handles[i].hid_ri);
-        }
-
-    skip:
-        free(dev_node);
-    }
-
-    free(ridl);
-
     hid_mgr_unlock();
+    ri_handles[i] = ri_handles[--ri_ndevs];
+}
+
+static char *ri_device_name(HANDLE device)
+{
+    UINT chars = 0;
+    char *node = NULL;
+
+    /* Some keyboard/mouse handles only supply the terminating NUL. An
+       empty path has no persistent mapping and the data query fails even
+       with an oversized buffer. Names are sized in wide characters. */
+    if (GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, NULL, &chars) ==
+            (UINT) -1 ||
+        chars <= 1 || chars > 32768) {
+        return NULL;
+    }
+
+    wchar_t *name = xcalloc((chars + 1) * sizeof(*name));
+    if (GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, name, &chars) !=
+            (UINT) -1 &&
+        name[0]) {
+        /* Retain the existing ANSI device key and legacy NT path fixup. */
+        if (name[0] == L'\\' && name[1] == L'?') {
+            name[1] = L'\\';
+        }
+        wstr_narrow(name, &node);
+    }
+    free(name);
+    return node;
+}
+
+static void ri_add(HANDLE device, DWORD type)
+{
+    if (!device || (type != RIM_TYPEKEYBOARD && type != RIM_TYPEMOUSE) ||
+        ri_find(device) != ri_ndevs) {
+        return;
+    }
+
+    char *node = ri_device_name(device);
+    if (node == NULL) {
+        /* A device may also have disappeared between list and name queries. */
+        return;
+    }
+
+    /* Creating an input device can enumerate SetupAPI and query the driver.
+       Never block the mapper or EAMIO on that work. */
+    struct hid_ri *input;
+    if (type == RIM_TYPEKEYBOARD) {
+        kbd_create(&input, node);
+    } else {
+        mouse_create(&input, node);
+    }
+
+    hid_mgr_lock();
+    struct hid_stub *stub = hid_mgr_get_named_stub(node);
+    size_t i;
+    for (i = 0; i < ri_ndevs; i++) {
+        if (ri_handles[i].stub == stub) {
+            break;
+        }
+    }
+
+    /* A replacement can arrive before the old handle's removal notice.
+       Never replace a generic HID backend that owns a shared path. */
+    bool available = !hid_stub_is_attached(stub) ||
+        (i < ri_ndevs && ri_handles[i].type == type &&
+         hid_stub_owns(stub, (struct hid *) ri_handles[i].input));
+    if (available) {
+        hid_stub_attach(stub, (struct hid *) input);
+    }
+    hid_mgr_unlock();
+    free(node);
+
+    if (!available) {
+        hid_close(((struct hid *) input));
+        return;
+    }
+    if (i == ri_ndevs) {
+        ri_ndevs++;
+        ri_handles = xrealloc(ri_handles, ri_ndevs * sizeof(*ri_handles));
+    }
+    ri_handles[i] = (struct ri_handle) {device, type, stub, input};
+}
+
+static void ri_scan_devices(void)
+{
+    /* Both list calls use an entry count. A hotplug can change it between
+       calls, so retry growth and process only the returned entries. */
+    for (unsigned int attempt = 0; attempt < 4; ++attempt) {
+        UINT count = 0;
+        if (GetRawInputDeviceList(NULL, &count, sizeof(RAWINPUTDEVICELIST)) ==
+            (UINT) -1) {
+            break;
+        }
+        if (count == 0) {
+            return;
+        }
+        if (SIZE_MAX / count < sizeof(RAWINPUTDEVICELIST)) {
+            break;
+        }
+        RAWINPUTDEVICELIST *list = xmalloc(count * sizeof(*list));
+        UINT capacity = count;
+        UINT got = GetRawInputDeviceList(list, &capacity, sizeof(*list));
+        if (got == (UINT) -1) {
+            DWORD error = GetLastError();
+            free(list);
+            if (error == ERROR_INSUFFICIENT_BUFFER) {
+                continue;
+            }
+            break;
+        }
+        if (got <= count) {
+            for (UINT i = 0; i < got; i++) {
+                ri_add(list[i].hDevice, list[i].dwType);
+            }
+            free(list);
+            return;
+        }
+        free(list);
+    }
+    log_warning("Raw Input list unavailable; waiting for device arrivals");
+}
+
+void ri_device_change(WPARAM change, HANDLE device)
+{
+    size_t i = ri_find(device);
+    if (change == GIDC_REMOVAL && i < ri_ndevs) {
+        ri_remove(i);
+    } else if (change == GIDC_ARRIVAL && device && i == ri_ndevs) {
+        RID_DEVICE_INFO info = {0};
+        UINT size = sizeof(info);
+        info.cbSize = size;
+        if (GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, &info, &size) !=
+            (UINT) -1) {
+            ri_add(device, info.dwType);
+        }
+    }
 }
 
 void ri_handle_msg(HRAWINPUT msg)
 {
-    unsigned int i;
-    unsigned int nbytes;
     RAWINPUT ri;
+    UINT size = sizeof(ri);
+    UINT bytes = GetRawInputData(msg, RID_INPUT, &ri, &size, sizeof(ri.header));
 
-    nbytes = sizeof(ri);
-
-    if (GetRawInputData(msg, RID_INPUT, &ri, &nbytes, sizeof(ri.header)) ==
-        (UINT) -1) {
-        log_warning(
-            "GetRawInputData failed: %x", (unsigned int) GetLastError());
-
-        return;
-    }
-
-    if (ri.header.hDevice == NULL) {
-        /* WTF?? I've seen this happen while remote-controlling someone's
-           desktop using TeamViewer, possibly due to an API hook injected by TV
-           doing something strange. However, if it's actually me misusing the
-           API somehow then I'd like to trap this case so that it doesn't blow
-           up my RawInput dispatcher. */
-        return;
-    }
-
-    for (i = 0; i < ri_ndevs; i++) {
-        if (ri_handles[i].fake_fd == ri.header.hDevice) {
-            hid_ri_handle_event(ri_handles[i].hid_ri, &ri);
-
-            return;
+    if (bytes == (UINT) -1) {
+        if (!ri_data_warned) {
+            ri_data_warned = true;
+            log_warning("GetRawInputData failed: %08x (further failures suppressed)",
+                        (unsigned int) GetLastError());
         }
+        return;
     }
+    if (bytes < sizeof(ri.header) || !ri.header.hDevice) {
+        return;
+    }
+    size_t i = ri_find(ri.header.hDevice);
+    if (i == ri_ndevs || ri.header.dwType != ri_handles[i].type) {
+        return;
+    }
+    size_t payload = ri.header.dwType == RIM_TYPEKEYBOARD ?
+        sizeof(ri.data.keyboard) : sizeof(ri.data.mouse);
+    if (bytes < offsetof(RAWINPUT, data) + payload) {
+        return;
+    }
+
+    struct ri_handle *entry = &ri_handles[i];
+    hid_mgr_lock();
+    if (hid_stub_owns(entry->stub, (struct hid *) entry->input)) {
+        hid_ri_handle_event(entry->input, &ri);
+    }
+    hid_mgr_unlock();
+}
+
+static bool ri_register(HWND target, DWORD flags)
+{
+    const RAWINPUTDEVICE filters[] = {
+        {KBD_DEVICE_USAGE_KEYBOARD >> 16, (uint16_t) KBD_DEVICE_USAGE_KEYBOARD,
+         flags, target},
+        {KBD_DEVICE_USAGE_KEYPAD >> 16, (uint16_t) KBD_DEVICE_USAGE_KEYPAD,
+         flags, target},
+        {MOUSE_DEVICE_USAGE >> 16, (uint16_t) MOUSE_DEVICE_USAGE, flags, target},
+    };
+    return RegisterRawInputDevices(filters, lengthof(filters), sizeof(filters[0]));
+}
+
+void ri_init(HWND hwnd)
+{
+    ri_data_warned = false;
+    if (!ri_register(hwnd, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY)) {
+        log_fatal("RegisterRawInputDevices failed: %08x",
+                  (unsigned int) GetLastError());
+    }
+    ri_scan_devices();
 }
 
 void ri_fini(void)
 {
-    RAWINPUTDEVICE filter[3];
-
+    if (!ri_register(NULL, RIDEV_REMOVE)) {
+        log_warning("RegisterRawInputDevices(RIDEV_REMOVE) failed: %08x",
+                    (unsigned int) GetLastError());
+    }
+    while (ri_ndevs) {
+        ri_remove(ri_ndevs - 1);
+    }
     free(ri_handles);
     ri_handles = NULL;
-    ri_ndevs = 0;
-
-    filter[0].usUsagePage = KBD_DEVICE_USAGE_KEYBOARD >> 16;
-    filter[0].usUsage = (uint16_t) KBD_DEVICE_USAGE_KEYBOARD;
-    filter[0].dwFlags = RIDEV_REMOVE;
-    filter[0].hwndTarget = NULL;
-
-    filter[1].usUsagePage = KBD_DEVICE_USAGE_KEYPAD >> 16;
-    filter[1].usUsage = (uint16_t) KBD_DEVICE_USAGE_KEYPAD;
-    filter[1].dwFlags = RIDEV_REMOVE;
-    filter[1].hwndTarget = NULL;
-
-    filter[2].usUsagePage = MOUSE_DEVICE_USAGE >> 16;
-    filter[2].usUsage = (uint16_t) MOUSE_DEVICE_USAGE;
-    filter[2].dwFlags = RIDEV_REMOVE;
-    filter[2].hwndTarget = NULL;
-
-    if (!RegisterRawInputDevices(filter, lengthof(filter), sizeof(filter[0]))) {
-        log_warning(
-            "RegisterRawInputDevices(RIDEV_REMOVE) failed: %x",
-            (unsigned int) GetLastError());
-    }
 }

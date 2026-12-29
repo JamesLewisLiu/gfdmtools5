@@ -333,8 +333,11 @@ static void test_persistence(void)
         "press/release");
 }
 
+#include "raw-input-test.h"
+
 int main(void)
 {
+    test_raw_input();
     test_report_buttons();
     test_keyboard();
     test_capture();

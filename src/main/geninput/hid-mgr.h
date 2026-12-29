@@ -21,6 +21,8 @@ const char *hid_stub_get_dev_node(struct hid_stub *stub);
 void hid_stub_attach(struct hid_stub *stub, struct hid *hid);
 void hid_stub_detach(struct hid_stub *stub);
 bool hid_stub_get_name(struct hid_stub *stub, wchar_t *name, size_t *nchars);
+/* Internal identity check. Call while holding the HID manager lock. */
+bool hid_stub_owns(const struct hid_stub *stub, const struct hid *hid);
 bool hid_stub_is_attached(struct hid_stub *stub);
 bool hid_stub_get_device_usage(struct hid_stub *stub, uint32_t *usage);
 bool hid_stub_get_controls(
@@ -31,7 +33,12 @@ bool hid_stub_get_value(
     struct hid_stub *stub, size_t control_no, int32_t *out_value);
 bool hid_stub_set_light(
     struct hid_stub *stub, size_t light_no, uint32_t intensity);
-bool hid_stub_handle_completion(
-    struct hid_stub *stub, OVERLAPPED *ovl, size_t nbytes);
+/* Private to the USB worker. These calls require the manager lock.
+   On failure the worker owns the retired device and closes it unlocked. */
+bool hid_stub_begin_io(struct hid_stub *stub);
+bool hid_stub_attach_io(struct hid_stub *stub, struct hid_fd *fd, uintptr_t key);
+struct hid_fd *hid_mgr_io_complete(
+    uintptr_t key, OVERLAPPED *ovl, size_t nbytes, DWORD *error,
+    const char **recheck);
 
 #endif

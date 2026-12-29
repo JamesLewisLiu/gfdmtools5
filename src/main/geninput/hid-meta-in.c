@@ -339,8 +339,7 @@ bool hid_meta_in_dispatch(
     r = hid_meta_in_lookup_report(meta, report_id);
 
     if (r == NULL) {
-        log_warning("Got spurious report with ID %02x", report_id);
-
+        /* The USB worker reports this after releasing the manager lock. */
         return false;
     }
 

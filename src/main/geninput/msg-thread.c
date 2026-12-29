@@ -30,7 +30,14 @@ msg_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     switch (msg) {
         case WM_INPUT:
             ri_handle_msg((HRAWINPUT) lparam);
+            /* Foreground packets require default window cleanup. */
+            if (GET_RAWINPUT_CODE_WPARAM(wparam) == RIM_INPUT) {
+                return DefWindowProc(hwnd, msg, wparam, lparam);
+            }
+            return 0;
 
+        case WM_INPUT_DEVICE_CHANGE:
+            ri_device_change(wparam, (HANDLE) lparam);
             return 0;
 
         case WM_DEVICECHANGE:

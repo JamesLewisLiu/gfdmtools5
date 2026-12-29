@@ -14,17 +14,6 @@
 #include "util/mem.h"
 #include "util/thread.h"
 
-enum io_thread_cmd {
-    IO_THREAD_CMD_STOP,
-    IO_THREAD_CMD_ADD_DEVICE,
-};
-
-struct io_thread_msg {
-    enum io_thread_cmd cmd;
-    const char *dev_node;
-    HANDLE barrier;
-};
-
 static HANDLE io_thread_cp;
 static int io_thread_id;
 
@@ -36,24 +25,63 @@ static int io_thread_proc(void *param);
 
 static void io_thread_proc_add_device(const char *dev_node)
 {
+    static uintptr_t generation;
     struct hid_stub *stub;
-    struct hid_fd *hid_fd;
-    uintptr_t ctx;
+    struct hid_fd *fd;
 
     hid_mgr_lock();
-
     stub = hid_mgr_get_named_stub(dev_node);
-
-    if (!hid_stub_is_attached(stub)) {
-        ctx = (uintptr_t) stub;
-
-        if (pac_open(&hid_fd, dev_node, io_thread_cp, ctx) ||
-            hid_generic_open(&hid_fd, dev_node, io_thread_cp, ctx)) {
-            hid_stub_attach(stub, (struct hid *) hid_fd);
-        }
+    bool available = hid_stub_begin_io(stub);
+    hid_mgr_unlock();
+    if (!available) {
+        return;
     }
 
+    /* Stubs live until after the IO thread joins. This is the only IOCP
+       consumer, so no completion can be dispatched before publication.
+       The key identifies one open, not the reusable stub or OVERLAPPED. */
+    if (++generation == 0) {
+        ++generation;
+    }
+    if (!pac_open(&fd, dev_node, io_thread_cp, generation) &&
+        !hid_generic_open(&fd, dev_node, io_thread_cp, generation)) {
+        return;
+    }
+
+    hid_mgr_lock();
+    bool published = hid_stub_attach_io(stub, fd, generation);
     hid_mgr_unlock();
+    if (!published) {
+        /* A Raw device or another backend claimed the path during open. */
+        hid_close(((struct hid *) fd));
+    }
+}
+
+static const char *io_thread_kind(uint32_t usage)
+{
+    switch (usage) {
+        case 0x00010000: return "PacDrive";
+        case 0x00010002: return "mouse";
+        case 0x00010004: return "joystick";
+        case 0x00010005: return "gamepad";
+        case 0x00010006: return "keyboard";
+        case 0x00010007: return "keypad";
+        case 0x00010008: return "multi-axis";
+        case 0x000c0001: return "consumer control";
+        default: return "generic";
+    }
+}
+
+static void io_thread_retire(struct hid_fd *fd, DWORD error)
+{
+    struct hid *hid = (struct hid *) fd;
+    uint32_t usage = 0;
+    hid_get_device_usage(hid, &usage);
+    log_warning(
+        "HID %s VID_%04X PID_%04X usage=%08x disconnected: %08x",
+        io_thread_kind(usage), (unsigned int) fd->vid, (unsigned int) fd->pid,
+        (unsigned int) usage, (unsigned int) error);
+    hid_close(hid);
 }
 
 static void io_thread_proc_init(void)
@@ -93,8 +121,6 @@ static void io_thread_proc_main_loop(void)
     uintptr_t ctx;
     OVERLAPPED *p_ovl;
     DWORD nbytes;
-    struct hid_stub *stub;
-    struct io_thread_msg *msg;
     BOOL ok;
     DWORD error;
 
@@ -107,35 +133,30 @@ static void io_thread_proc_main_loop(void)
         error = ok ? ERROR_SUCCESS : GetLastError();
 
         if (p_ovl != NULL) {
-            /* Failed transfers still carry the device's OVERLAPPED. */
-
-            stub = (struct hid_stub *) ctx;
-
+            /* Failed transfers also carry an OVERLAPPED. The manager
+               unlinks the failed owner before any logging or driver close. */
+            if (!ok && !error) {
+                error = ERROR_GEN_FAILURE;
+            }
+            const char *recheck = NULL;
             hid_mgr_lock();
-
-            if (!ok) {
-                log_warning(
-                    "Async IO returned failure: %08x", (unsigned int) error);
-                hid_stub_detach(stub);
-            } else {
-                hid_stub_handle_completion(stub, p_ovl, nbytes);
-            }
-
+            struct hid_fd *retired = hid_mgr_io_complete(
+                ctx, p_ovl, ok ? nbytes : 0, &error, &recheck);
             hid_mgr_unlock();
-
-        } else if (ok) {
-            /* No OVERLAPPED*, so this is a command message queued from a
-               different thread. */
-
-            msg = (struct io_thread_msg *) ctx;
-
-            if (msg->cmd == IO_THREAD_CMD_STOP) {
-                break;
-            } else if (msg->cmd == IO_THREAD_CMD_ADD_DEVICE) {
-                io_thread_proc_add_device(msg->dev_node);
-                SetEvent(msg->barrier);
+            if (retired != NULL) {
+                io_thread_retire(retired, error);
+                if (recheck) {
+                    io_thread_proc_add_device(recheck);
+                }
             }
-
+        } else if (ok) {
+            /* With no OVERLAPPED the key is either a stable HID stub
+               (arrival) or zero (STOP), never the caller's stack. */
+            if (!ctx) {
+                break;
+            }
+            io_thread_proc_add_device(
+                hid_stub_get_dev_node((struct hid_stub *) ctx));
         } else if (error == ERROR_ABANDONED_WAIT_0 ||
                    error == ERROR_INVALID_HANDLE) {
             /* Shutdown closed the port after a failed STOP post. */
@@ -187,44 +208,33 @@ void io_thread_init(void)
 
 void io_thread_add_device(const char *dev_node)
 {
-    struct io_thread_msg msg;
-    HANDLE cp;
-
-    cp = InterlockedCompareExchangePointer(&io_thread_cp, NULL, NULL);
+    HANDLE cp = InterlockedCompareExchangePointer(&io_thread_cp, NULL, NULL);
     if (cp == NULL) {
         /* The initial device scan runs after publishing the port. */
         return;
     }
 
-    msg.cmd = IO_THREAD_CMD_ADD_DEVICE;
-    msg.dev_node = dev_node;
-    msg.barrier = CreateEvent(NULL, TRUE, FALSE, NULL);
-    if (msg.barrier == NULL) {
-        log_warning(
-            "Creating USB hotplug barrier failed: %08x",
-            (unsigned int) GetLastError());
-        return;
-    }
+    /* WM_DEVICECHANGE owns the incoming string only during the callback.
+       The manager interns each path once and frees it after both workers
+       have joined. Raw input may continue while USB discovery runs. */
+    hid_mgr_lock();
+    struct hid_stub *stub = hid_mgr_get_named_stub(dev_node);
+    hid_mgr_unlock();
 
-    if (PostQueuedCompletionStatus(cp, 0, (uintptr_t) &msg, NULL)) {
-        WaitForSingleObject(msg.barrier, INFINITE);
-    } else {
+    if (!PostQueuedCompletionStatus(cp, 0, (uintptr_t) stub, NULL)) {
         log_warning(
             "Posting USB hotplug failed: %08x", (unsigned int) GetLastError());
     }
-    CloseHandle(msg.barrier);
 }
 
 void io_thread_fini(void)
 {
-    struct io_thread_msg msg;
     bool posted = false;
 
-    msg.cmd = IO_THREAD_CMD_STOP;
-
     if (io_thread_cp != NULL) {
-        posted = PostQueuedCompletionStatus(
-            io_thread_cp, 0, (uintptr_t) &msg, NULL);
+        /* The message thread has joined. FIFO therefore processes all
+           previous arrivals before STOP; abandoned keys own no resources. */
+        posted = PostQueuedCompletionStatus(io_thread_cp, 0, 0, NULL);
         if (!posted) {
             /* Wake a blocked worker even if the STOP packet could not be
                queued. The message thread has already joined at this point. */
