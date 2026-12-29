@@ -28,10 +28,14 @@ toolchain_32          := i686-w64-mingw32-
 
 gitrev                := $(shell git rev-parse HEAD)
 cppflags              := -I src -I src/main -I src/test -DGITREV=$(gitrev) -DGFDM_MOD=$(GFDM_MOD)
-cflags                := -O2 -pipe -ffunction-sections -fdata-sections \
+# Size-oriented optimization with whole-program removal of unused code.
+# Set LTO=0 for toolchains without linker plugin support (use a fresh BUILDDIR).
+LTO                   ?= 1
+optflags              := -Os $(if $(filter 1,$(LTO)),-flto)
+cflags                := $(optflags) -pipe -ffunction-sections -fdata-sections \
                           -Wall -std=c99 -DPSAPI_VERSION=1
 cflags_release        := -Werror
-ldflags		          := -Wl,--gc-sections -static -static-libgcc -static-libstdc++
+ldflags		          := $(optflags) -Wl,--gc-sections -static -static-libgcc -static-libstdc++
 
 #
 # The first target that GNU Make encounters becomes the default target.
@@ -157,7 +161,7 @@ modules		:= $(dlls) $(exes) $(libs) $(avsdlls) $(avsexes) $(testdlls) $(testexes
 define t_moddefs
 
 cppflags_$3	+= $(cppflags) -DBUILD_MODULE=$3
-cxxflags_$3	+= $(cxxflags)  # Add C++-specific flags
+cxxflags_$3	+= $(cxxflags) $(optflags)
 cflags_$3	+= $(cflags)
 release: cflags_$3	+= $(cflags_release)
 release: cxxflags_$3	+= $(cxxflags_release)  # Add C++-specific release flags

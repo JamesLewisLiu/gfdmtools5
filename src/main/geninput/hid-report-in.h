@@ -5,14 +5,18 @@
 #include <hidsdi.h>
 #include <windows.h>
 
+#include <stdbool.h>
 #include <stdint.h>
 
 struct hid_report_in {
     uint8_t id;
+    bool buttons_valid;
+    uint16_t button_collection;
     uint32_t nbuttons;
     uint32_t *buttons;
     uint8_t *bytes;
     uint32_t nbytes;
+    uint32_t npressed;
 };
 
 void hid_report_in_init(

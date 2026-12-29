@@ -24,6 +24,7 @@ void hid_report_in_init(
     PHIDP_PREPARSED_DATA ppd)
 {
     r->id = report_id;
+    r->buttons_valid = false;
     r->nbuttons = nbuttons;
     r->buttons = xmalloc(sizeof(*r->buttons) * r->nbuttons);
     r->bytes = bytes;
@@ -49,6 +50,7 @@ bool hid_report_in_exchange(
 
     r->bytes = *bytes;
     r->nbytes = nbytes;
+    r->buttons_valid = false;
 
     *bytes = last_bytes;
 
@@ -66,30 +68,41 @@ bool hid_report_in_get_bit(
     unsigned long nbuttons;
     NTSTATUS result;
 
-    nbuttons = r->nbuttons;
-    result = HidP_GetUsagesEx(
-        HidP_Input,
-        collection_id,
-        (USAGE_AND_PAGE *) r->buttons,
-        &nbuttons,
-        ppd,
-        (PCHAR) r->bytes,
-        (unsigned long) r->nbytes);
+    /* One report belongs to one device descriptor. Its bytes stay immutable
+       until exchange, so bindings in the same collection share a decode. */
+    if (!r->buttons_valid || r->button_collection != collection_id) {
+        nbuttons = r->nbuttons;
+        result = HidP_GetUsagesEx(
+            HidP_Input,
+            collection_id,
+            (USAGE_AND_PAGE *) r->buttons,
+            &nbuttons,
+            ppd,
+            (PCHAR) r->bytes,
+            (unsigned long) r->nbytes);
 
-    if (result != HIDP_STATUS_SUCCESS) {
-        log_warning(
-            "HidP_GetUsagesEx failed for report %02X: %08x",
-            r->id,
-            (unsigned int) result);
+        if (result != HIDP_STATUS_SUCCESS) {
+            /* A failed call may have overwritten the previous collection. */
+            r->buttons_valid = false;
+            log_warning(
+                "HidP_GetUsagesEx failed for report %02X: %08x",
+                r->id,
+                (unsigned int) result);
 
-        return false;
+            return false;
+        }
+
+        r->button_collection = collection_id;
+        r->npressed = nbuttons;
+        r->buttons_valid = true;
     }
 
     *value = 0;
 
-    for (i = 0; i < nbuttons; i++) {
+    for (i = 0; i < r->npressed; i++) {
         if (r->buttons[i] == usage) {
             *value = 1;
+            break;
         }
     }
 

@@ -191,6 +191,8 @@ gamestart-v7-dm.bat -p layered.full_verify=true
 Or set `layered.full_verify=true` in that mode's config, then restore it to
 `false` for normal cached starts. Full scans hash each distinct object once;
 multiple index records referencing the same object need no duplicate read.
+Successful scans only replace the cache when records have changed. A forced
+scan with identical results still verifies the contents and skips the rewrite.
 Deleting just `verified-cache.bin` also triggers fresh validation. Logs report
 preflight milliseconds, cache hits, hashed objects and bytes; game initialization
 after the preflight is measured separately.

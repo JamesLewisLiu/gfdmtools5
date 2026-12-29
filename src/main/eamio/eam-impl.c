@@ -203,13 +203,17 @@ uint16_t eam_impl_get_keypad_state(struct eam *eam, uint8_t unit_no)
 
     log_assert(unit_no < lengthof(eam->units));
 
-    if (eam->mux && eam_impl_get_active_unit() != unit_no) {
+    unit = &eam->units[unit_no];
+    if (unit->hid == NULL ||
+        (eam->mux && eam_impl_get_active_unit() != unit_no)) {
         return 0;
     }
 
+    /* Keep a complete keypad read together with respect to HID reports,
+       device removal and mapper reads of the same device. */
+    hid_mgr_lock();
     eam_impl_bind_keypad(eam, unit_no);
 
-    unit = &eam->units[unit_no];
     result = 0;
 
     if (unit->bound_ctls) {
@@ -228,9 +232,11 @@ uint16_t eam_impl_get_keypad_state(struct eam *eam, uint8_t unit_no)
         }
     }
 
+    hid_mgr_unlock();
     return result;
 }
 
+/* Called with the HID manager locked by the keypad or sensor reader. */
 static void eam_impl_bind_keypad(struct eam *eam, uint8_t unit_no)
 {
     const uint32_t *usages;
@@ -242,8 +248,7 @@ static void eam_impl_bind_keypad(struct eam *eam, uint8_t unit_no)
 
     unit = &eam->units[unit_no];
 
-    if (unit->bound_ctls || unit->hid == NULL ||
-        !hid_stub_is_attached(unit->hid)) {
+    if (unit->bound_ctls || !hid_stub_is_attached(unit->hid)) {
         return;
     }
 
@@ -257,16 +262,15 @@ static void eam_impl_bind_keypad(struct eam *eam, uint8_t unit_no)
 
     unit->bound_ctls = true;
 
-    hid_mgr_lock();
-
     if (!hid_stub_get_controls(unit->hid, NULL, &ncontrols)) {
-        goto size_fail;
+        return;
     }
 
     controls = xmalloc(ncontrols * sizeof(*controls));
 
     if (!hid_stub_get_controls(unit->hid, controls, &ncontrols)) {
-        goto content_fail;
+        free(controls);
+        return;
     }
 
     for (control_no = 0; control_no < ncontrols; control_no++) {
@@ -282,16 +286,6 @@ static void eam_impl_bind_keypad(struct eam *eam, uint8_t unit_no)
     }
 
     free(controls);
-
-    hid_mgr_unlock();
-
-    return;
-
-content_fail:
-    free(controls);
-
-size_fail:
-    hid_mgr_unlock();
 }
 
 bool eam_impl_get_sensor_state(struct eam *eam, uint8_t unit_no)
@@ -306,19 +300,18 @@ bool eam_impl_get_sensor_state(struct eam *eam, uint8_t unit_no)
     unit = &eam->units[unit_no];
     result = false;
 
+    if (unit->hid == NULL) {
+        return false;
+    }
+
+    hid_mgr_lock();
     eam_impl_bind_keypad(eam, unit_no);
-
-    if (!unit->bound_ctls) {
+    if (!unit->bound_ctls || unit->sensor_ctl == (size_t) -1 ||
+        !hid_stub_get_value(unit->hid, unit->sensor_ctl, &value)) {
+        hid_mgr_unlock();
         return false;
     }
-
-    if (unit->sensor_ctl == (size_t) -1) {
-        return false;
-    }
-
-    if (!hid_stub_get_value(unit->hid, unit->sensor_ctl, &value)) {
-        return false;
-    }
+    hid_mgr_unlock();
 
     now = GetTickCount();
 

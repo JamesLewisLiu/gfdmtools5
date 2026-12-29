@@ -64,6 +64,12 @@ becomes the merge base if present. Native binary XML is decoded with that
 version's AVS before merging. Text encoding and AVS type attributes must remain
 appropriate for the original file.
 
+Whole-file, PNG and XML lookup share a single directory scan per request.
+The converter reads the base archive directly from the supplied memory and
+uses the same PNG bytes for inspection and decoding. Use folder names that
+round-trip in the active Windows code page. Unrepresentable names are skipped
+to avoid selecting a different file by an approximate name.
+
 Generated files live in EXE-local `data_mods/_cache/generated/`. Mod additions,
 changes and removals invalidate the affected result on the next open; the first
 conversion can take time. Unchanged results are reused, including across
@@ -277,7 +283,10 @@ maximum gap. Startup, loading, pauses and window switches are included.
 These are process measurements, not display scan-out or hit latency.
 Statistics default to off. Leave `-Y` off when comparing timings.
 
-USB HID reports now wake the completion-port worker directly. MIDI polling
+USB HID reports wake the completion-port worker directly. Button bindings in
+the same collection share a successful decode until the report changes.
+Update geninput.dll and eamio.dll together to synchronize keypad and sensor
+reads with report replacement. MIDI polling
 visits active notes only and skips the clock read when all ports are idle.
 
 ## Display and configuration

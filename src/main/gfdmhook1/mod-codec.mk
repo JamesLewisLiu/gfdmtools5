@@ -1,7 +1,8 @@
 libs += gfdm-mod-codec
 srcdir_gfdm-mod-codec := src/main/gfdmhook1
-cppflags_gfdm-mod-codec := -I src/main/gfdmhook1/ifs/3rd_party/fmt/include -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DFMT_HEADER_ONLY
-cxxflags_gfdm-mod-codec := -std=gnu++23 -O2 -Wall -ffunction-sections -fdata-sections
+gfdm_fmt_flags := -I src/main/gfdmhook1/ifs/3rd_party/fmt/include -DFMT_HEADER_ONLY -DFMT_OPTIMIZE_SIZE=2 -DFMT_BUILTIN_TYPES=0
+cppflags_gfdm-mod-codec := $(gfdm_fmt_flags) -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DRAPIDXML_NO_STREAMS
+cxxflags_gfdm-mod-codec := -std=gnu++23 -Wall -ffunction-sections -fdata-sections
 cppsrc_gfdm-mod-codec := mod-codec.cpp ifs/texbin.cpp ifs/3rd_party/lodepng.cpp \
     ifs/3rd_party/libsquish/alpha.cpp \
     ifs/3rd_party/libsquish/clusterfit.cpp \

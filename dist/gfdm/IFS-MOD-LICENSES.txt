@@ -7,8 +7,13 @@ ifs_layeredfs by mon and contributors
 https://github.com/mon/ifs_layeredfs
 Pinned revision: a0312f8a23a2a7823bdb6a0f634cb58847874c1b
 Only the texbin codec and required headers/dependencies are integrated.
-Local source changes: LF/whitespace normalization, unused AVS include omitted, and one
-non-ASCII fmt example comment translated. Codec algorithms are unchanged.
+Local source changes include LF/whitespace normalization, omission of an unused
+AVS include and translation of one non-ASCII fmt example comment. GFDM adapts
+texbin I/O and buffer ownership, reuses inspected PNG bytes, initializes LZ77
+history on demand, compares overlapping matches without copying the dictionary
+and stops prefix decoding once the requested bytes have been produced.
+It also adapts the string-view helper for compact fmt builds and preserves
+raw texture entries when reading archives from memory.
 
 Treat the license for this code as though it were the Apache-2.0 license,
 WITH THE FOLLOWING MODIFICATIONS:

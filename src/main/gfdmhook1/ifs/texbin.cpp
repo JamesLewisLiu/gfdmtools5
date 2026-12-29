@@ -1,4 +1,6 @@
-/* GFDM integration: unused AVS header omitted; codec logic unchanged. */
+/* GFDM integration: omit unused AVS header, reuse PNG and texture buffers,
+   use bounded memory input and checked buffered writes,
+   initialize LZ77 history and compare overlapping matches without copies. */
 #define LOG_MODULE "layeredfs-texbin"
 
 #include "texbin.hpp"
@@ -10,8 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <fstream>
+#include <array>
+#include <iterator>
+#include <stdexcept>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -159,9 +164,9 @@ static std::vector<uint8_t> argb8888_to_texture_data(
 
     std::vector<uint8_t> data;
     data.reserve(0x40 + image_size);
-    auto write = [&data, little_endian](const std::vector<uint8_t>& bytes) {
+    auto write = [&data, little_endian](std::initializer_list<uint8_t> bytes) {
         if (little_endian) {
-            data.insert(data.end(), bytes.rbegin(), bytes.rend());
+            data.insert(data.end(), std::rbegin(bytes), std::rend(bytes));
         } else {
             data.insert(data.end(), bytes.begin(), bytes.end());
         }
@@ -169,13 +174,13 @@ static std::vector<uint8_t> argb8888_to_texture_data(
     auto write_int = [&data, little_endian](auto val) {
         uint8_t b[sizeof(val)];
         memcpy(b, &val, sizeof(val));
-        std::vector v(b, b + sizeof(val));
+
 
         // note this is reversed to `write`, since the value is LE by default
         if (little_endian) {
-            data.insert(data.end(), v.begin(), v.end());
+            data.insert(data.end(), std::begin(b), std::end(b));
         } else {
-            data.insert(data.end(), v.rbegin(), v.rend());
+            data.insert(data.end(), std::rbegin(b), std::rend(b));
         }
     };
 
@@ -214,104 +219,100 @@ static std::vector<uint8_t> argb8888_to_texture_data(
     return texbin_lz77_compress(data);
 }
 
-static std::vector<istring> load_names(std::istream& f, uint32_t name_offset) {
-    std::vector<istring> ret;
+// The host already owns the full BIN. Parse offsets in place without a
+// second file-sized copy or an iostream and its locale machinery.
+namespace {
+using Bytes = std::span<const uint8_t>;
 
-    f.seekg(name_offset);
+template <typename T>
+bool read_at(Bytes bytes, size_t offset, T& value) {
+    if (offset > bytes.size() || sizeof(T) > bytes.size() - offset)
+        return false;
+    memcpy(&value, bytes.data() + offset, sizeof(T));
+    return true;
+}
 
-    TexbinNamesHdr name_hdr;
-    if (!f.read((char*)&name_hdr, sizeof(name_hdr))) {
+static std::vector<istring> load_names(Bytes bytes, size_t offset, uint32_t expected) {
+    TexbinNamesHdr header;
+    if (!read_at(bytes, offset, header) || header.magic != "PMAN" ||
+        header.names_count != expected ||
+        expected > (bytes.size() - offset - sizeof(header)) / sizeof(TexbinNameEntry)) {
         log_warning("bad names");
-        return ret;
+        return {};
     }
-
-    if (name_hdr.magic != "PMAN") {
-        log_warning("bad name magic");
-        return ret;
-    }
-
-#ifdef TEXBIN_VERBOSE
-    name_hdr.debug();
-#endif
-
-    ret.resize(name_hdr.names_count);
-    TexbinNameEntry entry;
-    for (uint32_t i = 0; i < name_hdr.names_count; i++) {
-        if (!f.read((char*)&entry, sizeof(entry))) {
+    auto section = bytes.subspan(offset);
+    std::vector<istring> names(expected);
+    for (size_t i = 0; i < expected; ++i) {
+        TexbinNameEntry entry;
+        if (!read_at(section, sizeof(header) + i * sizeof(entry), entry) ||
+            entry.id >= expected || entry.str_offset >= section.size()) {
             log_warning("bad name entry at {}", i);
-            return ret;
+            return {};
         }
-        auto pos = f.tellg();
-
-        f.seekg(name_offset + entry.str_offset);
-        istring name = "";
-        char ch;
-        while (f.get(ch) && ch > '\0') {
-            name += ch;
+        auto start = reinterpret_cast<const char*>(section.data() + entry.str_offset);
+        auto end = static_cast<const char*>(memchr(start, 0, section.size() - entry.str_offset));
+        if (!end) {
+            log_warning("unterminated name at {}", i);
+            return {};
         }
-        if (!f) {
-            log_warning("bad name entry at {}", i);
-            return ret;
-        }
-        ret[entry.id] = name;
-
-        f.seekg(pos);
+        names[entry.id].assign(start, end - start);
     }
-
-    return ret;
+    return names;
 }
 
-static std::vector<std::vector<uint8_t>> load_data(std::istream& f, const TexbinHdr& hdr) {
-    bool warned_about_size_mismatch = false;
-
-    std::vector<std::vector<uint8_t>> ret;
-    ret.reserve(hdr.file_count);
-
-    f.seekg(hdr.data_entry_offset);
-
-    TexbinDataEntry entry;
-    for (uint32_t i = 0; i < hdr.file_count; i++) {
-        if (!f.read((char*)&entry, sizeof(entry))) {
-            log_warning("bad data entry at {}", i);
-            return ret;
-        }
-        auto pos = f.tellg();
-
-        f.seekg(entry.offset);
-
-        // the size *appears* to be the compressed size, but older (??) versions
-        // of texbintool seem to emit the decompressed size, so do a quick read
-        // and double check. The game seems to ignore the "bad" size and use the
-        // actual data len, so they're not broken.
+static bool load_data(Bytes bytes, const TexbinHdr& hdr, const std::vector<istring>& names,
+                      std::map<istring, ImageEntryParsed>& images) {
+    if (hdr.data_entry_offset > bytes.size() ||
+        hdr.file_count > (bytes.size() - hdr.data_entry_offset) / sizeof(TexbinDataEntry))
+        return false;
+    bool warned = false;
+    for (size_t i = 0; i < hdr.file_count; ++i) {
+        TexbinDataEntry entry;
         uint32_t sizes[2];
-        if (!f.read((char*)&sizes[0], sizeof(sizes))) {
-            log_warning("can't read data at i {} offset {}", i, entry.offset);
-            return ret;
+        if (!read_at(bytes, hdr.data_entry_offset + i * sizeof(entry), entry) ||
+            !read_at(bytes, entry.offset, sizes))
+            return false;
+        // Some texbintool versions wrote the decompressed size. Match the
+        // native reader and use the size recorded inside the texture.
+        // A zero compressed length denotes a verbatim texture.
+        size_t length = _byteswap_ulong(sizes[1] ? sizes[1] : sizes[0]);
+        if (length > bytes.size() - entry.offset - sizeof(sizes))
+            return false;
+        length += sizeof(sizes);
+        if (entry.size != length && !warned) {
+            log_warning("File has invalid entry size, using real size");
+            warned = true;
         }
-
-        auto comp_len = _byteswap_ulong(sizes[1]);
-        if (entry.size != (comp_len + 8)) {
-            if (!warned_about_size_mismatch) {
-                warned_about_size_mismatch = true;
-                log_warning("File has invalid entry size, using real size");
-            }
-            entry.size = comp_len + 8;
-        }
-
-        f.seekg(entry.offset);
-        std::vector<uint8_t> data;
-        data.resize(entry.size);
-        if (!f.read((char*)&data[0], entry.size)) {
-            log_warning("can't read data at i {} offset {} len {}", i, entry.offset, entry.size);
-            return ret;
-        }
-        ret.push_back(data);
-
-        f.seekg(pos);
+        auto chunk = bytes.subspan(entry.offset, length);
+        images[names[i]].tex.assign(chunk.begin(), chunk.end());
     }
-
-    return ret;
+    return true;
 }
+
+// Keep stdio buffering for the numerous small directory entries. Do not
+// publish the cache file if a seek, write or final flush failed.
+class BinWriter {
+    std::unique_ptr<FILE, decltype(&fclose)> file;
+  public:
+    explicit BinWriter(const char* path) : file(fopen(path, "wb"), fclose) {}
+    explicit operator bool() const { return file != nullptr; }
+    void write(const char* data, size_t size) {
+        if (fwrite(data, 1, size, file.get()) != size)
+            throw std::runtime_error("Cannot write texbin");
+    }
+    uint32_t tellp() const {
+        long pos = ftell(file.get());
+        if (pos < 0)
+            throw std::runtime_error("Cannot measure texbin");
+        return static_cast<uint32_t>(pos);
+    }
+    void seekp(uint32_t offset, int origin = SEEK_SET) {
+        if (fseek(file.get(), offset, origin))
+            throw std::runtime_error("Cannot seek in texbin");
+    }
+    bool finish() { return fclose(file.release()) == 0; }
+};
+} // namespace
 
 // only have C++17, so can't use std::countl_zero
 uint8_t bit_length(uint32_t val) {
@@ -334,7 +335,7 @@ uint32_t hash_name(const char* name) {
     return hash;
 }
 
-void pad32(std::ofstream& f) {
+void pad32(BinWriter& f) {
     // pad to 4 bytes
     auto pad = 4 - (f.tellp() % 4);
     if (pad != 4) {
@@ -344,7 +345,7 @@ void pad32(std::ofstream& f) {
 }
 
 template <typename T>
-void write_names(std::ofstream& f, std::map<istring, T>& names) {
+void write_names(BinWriter& f, std::map<istring, T>& names) {
     auto start = f.tellp();
     TexbinNamesHdr hdr;
     f.write((char*)&hdr, sizeof(hdr)); // update with real values later
@@ -387,14 +388,14 @@ void write_names(std::ofstream& f, std::map<istring, T>& names) {
     f.write((char*)&hdr, sizeof(hdr));
 
     // back to the end for our consumer
-    f.seekp(0, std::ios::end);
+    f.seekp(0, SEEK_END);
 }
 
-bool Texbin::add_or_replace_image(const char* image_name, const char* png_path) {
+bool Texbin::add_or_replace_image(const char* image_name, const std::vector<uint8_t>& png) {
     unsigned error;
     std::vector<uint8_t> image;
     unsigned width, height;
-    error = lodepng::decode(image, width, height, png_path);
+    error = lodepng::decode(image, width, height, png);
     if (error) {
         log_warning("Can't load png {}: {}", error, lodepng_error_text(error));
         return false;
@@ -411,7 +412,7 @@ bool Texbin::add_or_replace_image(const char* image_name, const char* png_path) 
             return false;
         }
         log_info("Replacing rect image {}", image_name);
-        existing_rect->second.dirty_data = image;
+        existing_rect->second.dirty_data = std::move(image);
     } else if (existing_image != images.end()) {
         auto [w, h] = existing_image->second.peek_dimensions();
         if (width != w || height != h) {
@@ -447,13 +448,9 @@ void Texbin::debug() {
     VLOG("Total data: %d", total);
 }
 
-std::optional<Texbin> Texbin::from_stream(std::istream& f) {
-    f.seekg(0, std::ios::end);
-    auto file_len = f.tellg();
-    f.seekg(0);
-
+std::optional<Texbin> Texbin::from_bytes(std::span<const uint8_t> bytes) {
     TexbinHdr hdr;
-    if (!f.read((char*)&hdr, sizeof(hdr))) {
+    if (!read_at(bytes, 0, hdr)) {
         log_verbose("cannot read header");
         return std::nullopt;
     }
@@ -463,10 +460,9 @@ std::optional<Texbin> Texbin::from_stream(std::istream& f) {
         return std::nullopt;
     }
 
-    if (hdr.archive_size != file_len) {
-        log_warning("bad archive size (file said {} stream said {})", hdr.archive_size,
-            // TODO: hope that P3374R1 is implemented for C++26?
-            static_cast<std::streamoff>(file_len));
+    if (hdr.archive_size != bytes.size()) {
+        log_warning("bad archive size (file said {} stream said {})",
+            hdr.archive_size, bytes.size());
         return std::nullopt;
     }
 
@@ -474,26 +470,20 @@ std::optional<Texbin> Texbin::from_stream(std::istream& f) {
     hdr.debug();
 #endif
 
-    auto names = load_names(f, 0 + hdr.name_offset);
+    auto names = load_names(bytes, hdr.name_offset, hdr.file_count);
     if (names.size() != hdr.file_count) {
         log_warning("Name section mismatch against files");
         return std::nullopt;
     }
 
-    auto data = load_data(f, hdr);
-
     std::map<istring, ImageEntryParsed> images;
-    // images.reserve(hdr.file_count);
-
-    for (uint32_t i = 0; i < hdr.file_count; i++) {
-        images[names[i]] = ImageEntryParsed(data[i]);
-    }
+    if (!load_data(bytes, hdr, names, images))
+        return std::nullopt;
 
     std::map<istring, RectEntryParsed> rects;
     if (hdr.rect_offset) {
         TexbinRectHdr rect_hdr;
-        f.seekg(hdr.rect_offset);
-        if (!f.read((char*)&rect_hdr, sizeof(rect_hdr))) {
+        if (!read_at(bytes, hdr.rect_offset, rect_hdr)) {
             log_warning("cannot read rect header");
             return std::nullopt;
         }
@@ -506,17 +496,20 @@ std::optional<Texbin> Texbin::from_stream(std::istream& f) {
         rect_hdr.debug();
 #endif
 
-        auto rect_names = load_names(f, hdr.rect_offset + rect_hdr.name_offset);
+        auto section = bytes.subspan(hdr.rect_offset);
+        auto rect_names = load_names(section, rect_hdr.name_offset, rect_hdr.image_count);
 
         if (rect_names.size() != rect_hdr.image_count) {
             log_warning("Rect name section mismatch against files");
             return std::nullopt;
         }
 
-        f.seekg(hdr.rect_offset + rect_hdr.rect_entry_offset);
+        if (rect_hdr.rect_entry_offset > section.size() ||
+            rect_hdr.image_count > (section.size() - rect_hdr.rect_entry_offset) / sizeof(TexbinRectEntry))
+            return std::nullopt;
         for (uint32_t i = 0; i < rect_hdr.image_count; i++) {
             TexbinRectEntry entry;
-            if (!f.read((char*)&entry, sizeof(entry))) {
+            if (!read_at(section, rect_hdr.rect_entry_offset + i * sizeof(entry), entry)) {
                 log_warning("cannot read rect entry");
                 return std::nullopt;
             }
@@ -542,24 +535,11 @@ std::optional<Texbin> Texbin::from_stream(std::istream& f) {
         }
     }
 
-    auto ret = Texbin(images, rects);
+    auto ret = Texbin(std::move(images), std::move(rects));
 #ifdef TEXBIN_VERBOSE
     ret.debug();
 #endif
     return ret;
-}
-
-std::optional<Texbin> Texbin::from_path(const char* path) {
-    // there are a handful of .bin files we might try to parse that *aren't*
-    // texbins, so gate all logs before header magic check behind log_verbose
-    log_verbose("Opening {}", path);
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        log_verbose("cannot open");
-        return std::nullopt;
-    }
-
-    return Texbin::from_stream(f);
 }
 
 void Texbin::process_dirty_rects() {
@@ -583,7 +563,7 @@ void Texbin::process_dirty_rects() {
             log_warning("Can't update rect {}: cannot load tex", rect_name);
             continue;
         }
-        auto [tex, width, height] = *_tex;
+        auto& [tex, width, height] = *_tex;
 
         for (auto& rect : rects) {
             if (rect->x2() > width || rect->y2() > height) {
@@ -593,7 +573,7 @@ void Texbin::process_dirty_rects() {
                 continue;
             }
 
-            auto dirty = *rect->dirty_data;
+            const auto& dirty = *rect->dirty_data;
 
             for (size_t y = 0; y < rect->h; y++) {
                 size_t src_start = y * rect->w * 4;
@@ -610,7 +590,7 @@ void Texbin::process_dirty_rects() {
 }
 
 bool Texbin::save(const char* dest) {
-    std::ofstream f(dest, std::ios::binary);
+    BinWriter f(dest);
     if (!f) {
         log_warning("Can't open output");
         return false;
@@ -643,7 +623,7 @@ bool Texbin::save(const char* dest) {
     hdr.data_offset = (uint32_t)f.tellp();
 
     for (auto& [_name, data] : images) {
-        f.write((char*)&data.tex[0], data.tex.size());
+        f.write((const char*)data.tex.data(), data.tex.size());
         // the test files I have all seem to conform to this, but texbintool
         // only aligns the entire section. Better safe than sorry...
         pad32(f);
@@ -680,7 +660,7 @@ bool Texbin::save(const char* dest) {
         rect_hdr.image_count = (uint32_t)rects.size();
         f.seekp(hdr.rect_offset);
         f.write((char*)&rect_hdr, sizeof(rect_hdr));
-        f.seekp(0, std::ios::end);
+        f.seekp(0, SEEK_END);
     } else {
         hdr.rect_offset = 0;
     }
@@ -692,7 +672,7 @@ bool Texbin::save(const char* dest) {
     f.seekp(0);
     f.write((char*)&hdr, sizeof(hdr));
 
-    return true;
+    return f.finish();
 }
 
 std::pair<uint16_t, uint16_t> ImageEntryParsed::peek_dimensions() {
@@ -770,7 +750,7 @@ ImageEntryParsed::tex_to_argb8888() {
     }
 
     auto hdr = reinterpret_cast<TexHdr*>(&raw[0]);
-    std::vector<uint8_t> data(&raw[0x40], &raw[raw.size()]);
+    std::vector<uint8_t> data(raw.begin() + 0x40, raw.end());
     // note: texbintool has a different check. I think this is better?
     if (hdr->magic == "TDXT") {
         // little endian, nothing to do
@@ -785,7 +765,7 @@ ImageEntryParsed::tex_to_argb8888() {
 
     // happy path, already the right format
     if ((hdr->format1 & 0xFF) == TexFormat::BGRA) {
-        return make_tuple(data, hdr->width, hdr->height);
+        return make_tuple(std::move(data), hdr->width, hdr->height);
     }
 
     // useful constants
@@ -901,7 +881,7 @@ ImageEntryParsed::tex_to_argb8888() {
             return std::nullopt;
     }
 
-    return make_tuple(out_data, hdr->width, hdr->height);
+    return make_tuple(std::move(out_data), hdr->width, hdr->height);
 }
 
 // Based on: https://github.com/littlecxm/gitadora-textool/blob/fb55c4b813994fb46edecef358319432c17fe072/gitadora-texbintool/Program.cs#L174
@@ -912,7 +892,9 @@ std::vector<uint8_t> texbin_lz77_compress(const std::vector<uint8_t>& data) {
     std::vector<uint8_t> output(8, 0); // fill 8 bytes for header
     output.reserve(data.size());       // should be performant enough
 
-    uint64_t lookup[0x10000];
+    // Zero-initialize only rows we use. The full 512 KiB history is too
+    // large for a game thread's stack, and wasteful for small textures.
+    std::array<std::unique_ptr<uint64_t[]>, 256> lookup;
 
     std::vector<uint8_t> dict(0x1000, 0);
 
@@ -939,37 +921,33 @@ std::vector<uint8_t> texbin_lz77_compress(const std::vector<uint8_t>& data) {
         int32_t dict_pos = 0;
 
         if (data_i + 2 < data.size()) {
-            uint32_t value;
-
-            value = data[data_i + 0] << 8;
-            value |= data[data_i + 1] << 0;
+            const auto& row = lookup[data[data_i]];
+            const uint64_t history = row ? row[data[data_i + 1]] : 0;
 
             for (int32_t i = 0; i < 5; i++) {
-                uint32_t index = (uint32_t)((lookup[value] >> (i * 12)) & 0xfff);
+                uint32_t index = (uint32_t)((history >> (i * 12)) & 0xfff);
 
                 //First byte doesn't match, so the others won't match too
                 if (data[data_i] != dict[index])
                     break;
 
-                //Temporary dictionary used on comparisons
-                auto cmp_dict   = dict;
-                size_t cmp_addr = dict_i;
-
+                // After the source reaches the write cursor, read bytes we
+                // have already matched. Equal cursors are a full window apart.
+                const size_t distance = ((dict_i - index - 1) & 0xfff) + 1;
                 uint32_t match_len = 0;
-
-                for (int32_t j = 0; j < 18 && data_i + j < data.size(); j++) {
-                    if (cmp_dict[(index + j) & 0xfff] == data[data_i + j])
-                        match_len++;
-                    else
+                for (size_t j = 0; j < 18 && data_i + j < data.size(); j++) {
+                    const auto byte = j < distance ? dict[(index + j) & 0xfff]
+                                                   : data[data_i + j - distance];
+                    if (byte != data[data_i + j])
                         break;
-
-                    cmp_dict[cmp_addr] = data[data_i + j];
-                    cmp_addr           = (cmp_addr + 1) & 0xfff;
+                    match_len++;
                 }
 
                 if (match_len > length && match_len < output.size()) {
                     length   = match_len;
                     dict_pos = index;
+                    if (length == 18) // longest encodable match
+                        break;
                 }
             }
         }
@@ -991,13 +969,11 @@ std::vector<uint8_t> texbin_lz77_compress(const std::vector<uint8_t>& data) {
 
         for (uint32_t i = 0; i < length; i++) {
             if (data_i + 1 < data.size()) {
-                uint32_t value;
-
-                value = data[data_i + 0] << 8;
-                value |= data[data_i + 1] << 0;
-
-                lookup[value] <<= 12;
-                lookup[value] |= (uint32_t)dict_i;
+                auto& row = lookup[data[data_i]];
+                if (!row)
+                    row = std::make_unique<uint64_t[]>(256);
+                auto& history = row[data[data_i + 1]];
+                history = (history << 12) | dict_i;
             }
 
             dict[dict_i] = data[data_i++];
@@ -1006,17 +982,22 @@ std::vector<uint8_t> texbin_lz77_compress(const std::vector<uint8_t>& data) {
     }
 
     output[bits_i]         = header;
-    *(uint32_t*)&output[0] = _byteswap_ulong((uint32_t)data.size());
-    *(uint32_t*)&output[4] = _byteswap_ulong((uint32_t)(output.size() - 8));
+    const uint32_t lengths[] = {_byteswap_ulong((uint32_t)data.size()),
+        _byteswap_ulong((uint32_t)(output.size() - 8))};
+    memcpy(output.data(), lengths, sizeof(lengths));
 
     return output;
 }
 
 std::vector<uint8_t> texbin_lz77_decompress(
     const std::vector<uint8_t>& comp_with_hdr, size_t max_len, bool debug) {
-    size_t decomp_len = _byteswap_ulong(*(uint32_t*)&comp_with_hdr[0]);
-    size_t comp_len   = _byteswap_ulong(*(uint32_t*)&comp_with_hdr[4]);
-    auto comp         = &comp_with_hdr[8];
+    if (comp_with_hdr.size() < 8) return {};
+    uint32_t lengths[2];
+    memcpy(lengths, comp_with_hdr.data(), sizeof(lengths));
+    size_t decomp_len = _byteswap_ulong(lengths[0]);
+    size_t comp_len   = _byteswap_ulong(lengths[1]);
+    if (comp_len > comp_with_hdr.size() - 8) return {};
+    auto comp = comp_with_hdr.data() + 8;
     if (debug) {
         VLOG(
             "%s: Comp sz %u decomp sz %u (clamp: %d)", __FUNCTION__, comp_len, decomp_len, max_len);
@@ -1040,7 +1021,7 @@ std::vector<uint8_t> texbin_lz77_decompress(
 
     uint8_t control = 0;
 
-    while (comp_i < comp_len) {
+    while (comp_i < comp_len && decomp.size() < decomp_len) {
         control = comp[comp_i++];
 
         for (auto i = 0; i < 8 && decomp.size() < decomp_len; i++) {
@@ -1053,6 +1034,7 @@ std::vector<uint8_t> texbin_lz77_decompress(
 
                 window_i &= 0xfff;
             } else {
+                if (comp_len - comp_i < 2) return decomp;
                 size_t slide_off = (((comp[comp_i + 1] & 0xf0) << 4) | comp[comp_i]) & 0xfff;
                 size_t slide_len = (comp[comp_i + 1] & 0x0f) + 3;
                 comp_i += 2;

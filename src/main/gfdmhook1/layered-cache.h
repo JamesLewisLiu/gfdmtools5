@@ -15,6 +15,7 @@ struct layered_cache {
     struct layered_cache_record *records;
     uint32_t *slots;
     bool *verified;
+    bool dirty;
     uint32_t count, hits, hashes;
     uint64_t bytes;
     char path[MAX_PATH];
@@ -99,34 +100,37 @@ static void layered_cache_begin(struct layered_cache *cache)
 static bool layered_cache_verify(struct layered_cache *cache, const char *path,
                                  const struct layered_entry *entry, bool force)
 {
-    uint32_t identity[12], slot = 0, index = 0;
-    uint8_t sha[32], md5[16];
+    struct layered_cache_record current;
+    uint32_t slot = 0, index = 0;
     uint64_t size = 0;
     HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (file == INVALID_HANDLE_VALUE) return false;
     bool eligible = cache->records && cache->slots && cache->verified &&
-        cache->path[0] && layered_file_identity(file, identity);
+        cache->path[0] && layered_file_identity(file, current.identity);
     if (eligible) {
         slot = layered_cache_slot(cache, entry->sha256);
         index = cache->slots[slot] ? cache->slots[slot] - 1 : cache->count;
         if (cache->slots[slot] && (!force || cache->verified[index]) &&
-            !memcmp(cache->records[index].identity, identity, sizeof(identity)) &&
+            !memcmp(cache->records[index].identity, current.identity, sizeof(current.identity)) &&
             !memcmp(cache->records[index].md5, entry->record.md5, 16) &&
-            identity[3] == 0 && identity[4] == entry->record.length) {
+            current.identity[3] == 0 && current.identity[4] == entry->record.length) {
             cache->hits++; CloseHandle(file); return true;
         }
     }
     /* This same read handle denies concurrent writers/deleters throughout
        metadata comparison and hashing. Never cache a merely existing file. */
-    bool ok = layered_hash_handle(file, sha, md5, &size) &&
-        size == entry->record.length && !memcmp(sha, entry->sha256, 32) &&
-        !memcmp(md5, entry->record.md5, 16);
+    bool ok = layered_hash_handle(file, current.sha, current.md5, &size) &&
+        size == entry->record.length && !memcmp(current.sha, entry->sha256, 32) &&
+        !memcmp(current.md5, entry->record.md5, 16);
     cache->hashes++; cache->bytes += size;
-    if (ok && eligible && index < LAYERED_CACHE_LIMIT && layered_file_identity(file, identity)) {
-        memcpy(cache->records[index].sha, sha, 32);
-        memcpy(cache->records[index].md5, md5, 16);
-        memcpy(cache->records[index].identity, identity, sizeof(identity));
+    if (ok && eligible && index < LAYERED_CACHE_LIMIT && layered_file_identity(file, current.identity)) {
+        /* Full verification must still hash each distinct input. An identical
+           result only updates this scan's deduplication state, not the file. */
+        if (!cache->slots[slot] || memcmp(&cache->records[index], &current, sizeof(current))) {
+            cache->records[index] = current;
+            cache->dirty = true;
+        }
         cache->verified[index] = true;
         if (!cache->slots[slot]) { cache->slots[slot] = index + 1; cache->count++; }
     }
@@ -140,7 +144,7 @@ static void layered_cache_end(struct layered_cache *cache, bool success)
     char temporary[MAX_PATH];
     /* Atomic replacement: failures only cost the next launch a full scan.
        Concurrent writers may lose cache hits, never validation requirements. */
-    if (success && cache->path[0] && cache->count && cache->records && cache->slots && cache->verified &&
+    if (success && cache->dirty && cache->path[0] && cache->count && cache->records && cache->slots && cache->verified &&
         snprintf(temporary, sizeof(temporary), "%s.%lu.tmp", cache->path, (unsigned long) GetCurrentProcessId()) < (int) sizeof(temporary) &&
         layered_hash_buffer(cache->records, cache->count * sizeof(*cache->records), header + 16)) {
         uint32_t version = 1;

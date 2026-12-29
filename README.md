@@ -17,7 +17,13 @@ python3 scripts/check-gfdm-packages.py build/mod/zip mod
 The default build generates five game packages per variant, plus 19 normal and 20 MOD x86 tests under `build/{normal,mod}/bin/indep-32`.
 Run `make packages` or `make tests` separately. Test EXEs run directly on Windows.
 `make build-docker` uses the same build graph. There is no x64 build target.
-Use a serial build: the inherited DLL/import-library rules can race during parallel linking.
+Use a serial build because the inherited DLL/import-library rules can race during parallel linking.
+
+The x86 builds use size optimization and link-time optimization (LTO) by default.
+With an older linker or archiver, use `make -j1 LTO=0 GFDM_MOD=1 BUILDDIR=build/mod-no-lto all`
+(or `GFDM_MOD=0` for normal). Use fresh output directories after changing the
+compiler or optimization flags. The packages still link their runtimes statically
+and preserve the original exported interfaces.
 
 GitHub Actions checks both sets of five packages, the Windows x86 tests and seventeen Python exporter fixtures.
 The workflow is `.github/workflows/build-gfdm.yaml`. Local validation and online Actions results are recorded separately.

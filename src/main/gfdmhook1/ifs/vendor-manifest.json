@@ -201,14 +201,14 @@
   },
   "texbin.cpp": {
     "upstream_sha256": "7dd46110fdcbddc86ec5942de4df936ab183878c8336fc83378615815760e051",
-    "sha256": "0cad7a360be89c18986a45a239ede8f376b91a892fd750970fe2a2d586223071"
+    "sha256": "ac8efb207fe870f73635266983cebe7ede6e4493b8988fe14c14dde8f0ca1269"
   },
   "texbin.hpp": {
     "upstream_sha256": "ec6c4e280f9ccbb2928317151abd6efb25f08f5aa8d2a9e110a1ae85e56014ab",
-    "sha256": "ec6c4e280f9ccbb2928317151abd6efb25f08f5aa8d2a9e110a1ae85e56014ab"
+    "sha256": "0426ec51941d90d6bdc6311e4abcf4871186332d34af4b0cfe1a4d00acc94884"
   },
   "utils.hpp": {
     "upstream_sha256": "b4d143842fe11bb5a0ab690cac2beb757431ef3740840d3fd511bc213be15d20",
-    "sha256": "b4d143842fe11bb5a0ab690cac2beb757431ef3740840d3fd511bc213be15d20"
+    "sha256": "e6af1219b1c689596ccba262af86fefd08c1ff9341af198c2dcebfc6a5144051"
   }
 }

@@ -12,7 +12,9 @@ struct gfdm_mod_backend {
     void (*release)(void *);
     void (*log)(int, const char *);
 };
-bool gfdm_mod_convert(const char *root, const char *relative,
+enum gfdm_mod_result { GFDM_MOD_NONE, GFDM_MOD_FILE, GFDM_MOD_GENERATED };
+/* Return an absolute path below root for either kind of override. */
+enum gfdm_mod_result gfdm_mod_resolve(const char *root, const char *relative,
     const struct gfdm_mod_backend *backend, char *output, size_t capacity);
 #ifdef __cplusplus
 }

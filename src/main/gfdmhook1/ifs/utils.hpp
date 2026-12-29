@@ -1,3 +1,4 @@
+/* GFDM integration: use standard string views for compact fmt support. */
 #pragma once
 
 #include <windows.h>
@@ -80,7 +81,8 @@ class istring : public std::basic_string<char, char_traits_insensitive> {
         return istring(fmt::format("{}/{}", downcast_ref(), component));
     }
     istring operator/(istring_view component) const {
-        return istring(fmt::format("{}/{}", downcast_ref(), component));
+        return istring(fmt::format("{}/{}", downcast_ref(),
+            std::string_view(component.data(), component.size())));
     }
     istring& operator/=(const char* component) { return *this = *this / component; }
     istring& operator/=(std::string_view component) { return *this = *this / component; }

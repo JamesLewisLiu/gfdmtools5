@@ -1,8 +1,12 @@
+/* GFDM integration: move owned texbin data and decode inspected PNG bytes from memory. */
 #pragma once
 
 #include <map>
 #include <optional>
+#include <span>
+#include <tuple>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "utils.hpp"
@@ -21,7 +25,7 @@ class ImageEntryParsed {
     std::vector<uint8_t> tex;
 
     ImageEntryParsed(std::vector<uint8_t> tex)
-        : tex(tex) {}
+        : tex(std::move(tex)) {}
     ImageEntryParsed()
         : tex(std::vector<uint8_t>()) {}
 
@@ -58,14 +62,13 @@ class Texbin {
     std::map<istring, RectEntryParsed> rects;
 
     Texbin(std::map<istring, ImageEntryParsed> images, std::map<istring, RectEntryParsed> rects)
-        : images(images)
-        , rects(rects) {}
+        : images(std::move(images))
+        , rects(std::move(rects)) {}
 
     Texbin() = default;
 
-    static std::optional<Texbin> from_path(const char* path);
-    static std::optional<Texbin> from_stream(std::istream& f);
-    bool add_or_replace_image(const char* image_name, const char* png_path);
+    static std::optional<Texbin> from_bytes(std::span<const uint8_t> bytes);
+    bool add_or_replace_image(const char* image_name, const std::vector<uint8_t>& png);
     bool save(const char* dest);
     void debug();
 

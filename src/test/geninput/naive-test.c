@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <hidsdi.h>
 
 #include "config/snap.h"
 #include "geninput/hid-mgr.h"
@@ -50,6 +51,81 @@ DWORD WINAPI test_get_window_thread_process_id(HWND hwnd, DWORD *pid)
 #undef GetAsyncKeyState
 #undef GetForegroundWindow
 #undef GetWindowThreadProcessId
+
+static unsigned int test_decodes;
+
+static NTSTATUS NTAPI test_init_report(
+    HIDP_REPORT_TYPE type, UCHAR id, PHIDP_PREPARSED_DATA ppd,
+    PCHAR bytes, ULONG size)
+{
+    assert(type == HidP_Input && size == 2);
+    bytes[0] = id;
+    bytes[1] = 0;
+    return HIDP_STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI test_get_usages(
+    HIDP_REPORT_TYPE type, USHORT collection, PUSAGE_AND_PAGE buttons,
+    PULONG count, PHIDP_PREPARSED_DATA ppd, PCHAR bytes, ULONG size)
+{
+    assert(type == HidP_Input && *count == 2 && size == 2);
+    test_decodes++;
+    buttons[0].UsagePage = 9;
+    buttons[0].Usage = collection + 1;
+    buttons[1].UsagePage = 7;
+    buttons[1].Usage = 1;
+    *count = bytes[1];
+    /* Exercise failure after the previous collection has been overwritten. */
+    return collection == 2 ? HIDP_STATUS_USAGE_NOT_FOUND : HIDP_STATUS_SUCCESS;
+}
+
+#define HidP_InitializeReportForID test_init_report
+#define HidP_GetUsagesEx test_get_usages
+#include "geninput/hid-report-in.c"
+#undef HidP_GetUsagesEx
+#undef HidP_InitializeReportForID
+
+static void test_report_buttons(void)
+{
+    struct hid_report_in report;
+    uint8_t *next = xmalloc(2);
+    int32_t value;
+
+    test_decodes = 0;
+    hid_report_in_init(&report, 3, 2, xmalloc(2), 2, NULL);
+    assert(hid_report_in_get_bit(&report, NULL, 0, 0x90001, &value) && !value);
+    assert(hid_report_in_get_bit(&report, NULL, 0, 0x70001, &value) && !value);
+    assert(test_decodes == 1);
+
+    next[0] = 3;
+    next[1] = 2;
+    assert(hid_report_in_exchange(&report, &next, 2));
+    assert(hid_report_in_get_bit(&report, NULL, 0, 0x90001, &value) && value);
+    assert(hid_report_in_get_bit(&report, NULL, 0, 0x70001, &value) && value);
+    assert(hid_report_in_get_bit(&report, NULL, 0, 0x90002, &value) && !value);
+    assert(test_decodes == 2);
+
+    assert(hid_report_in_get_bit(&report, NULL, 1, 0x90002, &value) && value);
+    assert(hid_report_in_get_bit(&report, NULL, 1, 0x90001, &value) && !value);
+    assert(test_decodes == 3);
+    assert(!hid_report_in_get_bit(&report, NULL, 2, 0x90002, &value));
+    assert(!hid_report_in_get_bit(&report, NULL, 2, 0x90002, &value));
+    assert(hid_report_in_get_bit(&report, NULL, 1, 0x90002, &value) && value);
+    assert(test_decodes == 6);
+
+    /* Reuse the original buffer with a shorter list, then release all. */
+    next[1] = 1;
+    assert(hid_report_in_exchange(&report, &next, 2));
+    assert(hid_report_in_get_bit(&report, NULL, 1, 0x70001, &value) && !value);
+    assert(hid_report_in_get_bit(&report, NULL, 1, 0x90002, &value) && value);
+    next[1] = 0;
+    assert(hid_report_in_exchange(&report, &next, 2));
+    assert(hid_report_in_get_bit(&report, NULL, 1, 0x90002, &value) && !value);
+    assert(test_decodes == 8);
+    hid_report_in_fini(&report);
+    free(next);
+    puts("PASS: HID report reuse, collections, failed decode and exchange");
+}
 
 static void test_reset(void)
 {
@@ -259,6 +335,7 @@ static void test_persistence(void)
 
 int main(void)
 {
+    test_report_buttons();
     test_keyboard();
     test_capture();
     test_persistence();

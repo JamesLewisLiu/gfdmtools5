@@ -15,6 +15,7 @@ static bool probe_disabled;
 static bool probe_native_reads;
 static FARPROC WINAPI observed_proc(HMODULE module,LPCSTR name);
 static unsigned int probe_modules, probe_files, probe_allocations, probe_crypto;
+static unsigned int probe_cache_writes;
 
 static HMODULE WINAPI observed_module(LPCSTR name)
 {
@@ -51,6 +52,8 @@ static HANDLE WINAPI observed_create(LPCSTR path, DWORD access, DWORD share,
     LPSECURITY_ATTRIBUTES security, DWORD creation, DWORD attributes, HANDLE template)
 {
     if (probe_disabled) { probe_files++; return INVALID_HANDLE_VALUE; }
+    if (creation == CREATE_NEW && (access & GENERIC_WRITE) &&
+        strstr(path, "verified-cache.bin.")) probe_cache_writes++;
     return CreateFileA(path, access, share, security, creation, attributes, template);
 }
 
@@ -565,7 +568,10 @@ static void check_verification_cache(void)
     write_fixture();
     root_file(path, sizeof(path), "_loose/verified-cache.bin");
     DeleteFileA(path);
+    probe_cache_writes = 0;
     assert(layered_load_manifest());
+    assert(probe_cache_writes == 1);
+    probe_cache_writes = 0;
     HANDLE file = CreateFileA(object_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     assert(file != INVALID_HANDLE_VALUE);
     assert(layered_file_identity(file, identity));
@@ -573,16 +579,43 @@ static void check_verification_cache(void)
     assert(layered_last_hashes == 1 && layered_last_cache_hits == 1);
     assert(layered_load_manifest());
     assert(layered_last_hashes == 0 && layered_last_cache_hits == 2);
+    assert(!probe_cache_writes);
     layered_cache_begin(&cache);
     struct layered_entry alternate = layered_entries[0];
     alternate.record.crc32 ^= 0x12345678; alternate.record.offset += 100;
     assert(layered_cache_verify(&cache, object_path, &alternate, false));
     assert(cache.hits == 1 && cache.hashes == 0); /* Shared across version records. */
     layered_cache_end(&cache, true);
+    assert(!probe_cache_writes);
     layered_full_verify = true;
     assert(layered_load_manifest());
     assert(layered_last_hashes == 1); /* Deduplicate within this scan. */
+    assert(layered_last_hash_bytes == sizeof(payload) - 1 && !probe_cache_writes);
     layered_full_verify = false;
+
+    /* A new version can extend the shared cache. Failed preflight must
+       publish nothing, and the next successful scan must keep both records. */
+    char extra[MAX_PATH];
+    uint64_t length;
+    root_file(extra, sizeof(extra), "extra.bin");
+    write_bytes(extra, "extra", 5);
+    assert(layered_hash_file(extra, alternate.sha256, alternate.record.md5, &length));
+    alternate.record.length = (uint32_t) length;
+    for (int commit = 0; commit <= 1; commit++) {
+        layered_cache_begin(&cache);
+        assert(cache.count == 1);
+        assert(layered_cache_verify(&cache, extra, &alternate, false));
+        assert(cache.count == 2 && cache.hashes == 1);
+        layered_cache_end(&cache, commit != 0);
+        assert(probe_cache_writes == (unsigned int)commit);
+    }
+    probe_cache_writes = 0;
+    assert(layered_load_manifest() && !layered_last_hashes);
+    layered_cache_begin(&cache);
+    assert(cache.count == 2 && layered_cache_verify(&cache, extra, &alternate, false));
+    assert(cache.hits == 1);
+    layered_cache_end(&cache, true);
+    assert(!probe_cache_writes && DeleteFileA(extra));
 
     /* A same-size overwrite with restored write time must still miss the
        cache: NTFS ChangeTime is part of the identity, unlike LastAccessTime. */
@@ -592,7 +625,7 @@ static void check_verification_cache(void)
     file = CreateFileA(object_path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     assert(file != INVALID_HANDLE_VALUE && SetFileTime(file, &created, NULL, &written)); CloseHandle(file);
     assert(!layered_load_manifest());
-    assert(layered_last_hashes == 1);
+    assert(layered_last_hashes == 1 && !probe_cache_writes);
     write_fixture(); assert(layered_load_manifest());
 
     /* Replacement with identical contents rehashes because its file ID is
@@ -601,18 +634,30 @@ static void check_verification_cache(void)
     write_bytes(object_path, payload, sizeof(payload) - 1);
     file = CreateFileA(object_path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     assert(file != INVALID_HANDLE_VALUE && SetFileTime(file, &created, NULL, &written)); CloseHandle(file);
+    probe_cache_writes = 0;
     assert(layered_load_manifest()); assert(layered_last_hashes == 1);
+    assert(probe_cache_writes == 1);
+    probe_cache_writes = 0;
+    assert(layered_load_manifest() && !layered_last_hashes && !probe_cache_writes);
     assert(DeleteFileA(object_path)); assert(!layered_load_manifest());
+    assert(!probe_cache_writes);
     write_fixture(); assert(layered_load_manifest());
 
     /* Corrupt/truncated caches are only hints: rebuild, do not bless files. */
+    probe_cache_writes = 0;
     write_bytes(path, "broken", 6);
     assert(layered_load_manifest()); assert(layered_last_hashes == 1);
+    assert(probe_cache_writes == 1);
+    probe_cache_writes = 0;
     assert(layered_load_manifest()); assert(layered_last_hashes == 0);
+    assert(!probe_cache_writes);
     FILE *f = fopen(path, "r+b"); assert(f); assert(!fseek(f, 48, SEEK_SET));
     int byte = fgetc(f); assert(byte != EOF && !fseek(f, 48, SEEK_SET));
     assert(fputc(byte ^ 1, f) != EOF && !fclose(f));
     assert(layered_load_manifest()); assert(layered_last_hashes == 1);
+    assert(probe_cache_writes == 1);
+    probe_cache_writes = 0;
+    assert(layered_load_manifest() && !layered_last_hashes && !probe_cache_writes);
 
     /* A concurrent writer cannot race metadata comparison and content reads. */
     layered_cache_begin(&cache);
@@ -624,7 +669,7 @@ static void check_verification_cache(void)
     assert(DeleteFileA(path)); assert(CreateDirectoryA(path, NULL));
     assert(layered_load_manifest()); assert(layered_last_hashes == 1);
     assert(RemoveDirectoryA(path));
-    puts("PASS: persistent cache hits, full override, same-size restored-time corruption, replacement, missing object, corrupt cache, writer exclusion and unwritable cache");
+    puts("PASS: no writes on warm/full unchanged verification, shared cache extension, failed scan isolation, restored-time corruption, replacement, missing object, corrupt cache, writer exclusion and unwritable cache");
 }
 
 #if GFDM_MOD
@@ -663,13 +708,77 @@ static FARPROC WINAPI mods_test_proc(HMODULE module, LPCSTR name)
     if (!strcmp(name, "avs_fs_lstat")) return (FARPROC)(void *)mods_test_stat;
     assert(!strcmp(name, "avs_fs_convert_path")); return (FARPROC)(void *)mods_test_convert;
 }
+
+static void check_mod_discovery(void)
+{
+    char path[MAX_PATH], out[MAX_PATH], long_name[MAX_PATH];
+    wchar_t wide[MAX_PATH];
+    assert(gfdm_mods_init(true) && gfdm_mods_enabled() && gfdm_mods_mount());
+    assert(!gfdm_mods_resolve("/data/texture.bin", out, sizeof(out)));
+    assert(!gfdm_mods_resolve("/data/new.wav", out, sizeof(out)));
+    root_file(path, sizeof(path), "data_mods/a_mod");
+    assert(CreateDirectoryA(path, NULL));
+    root_file(path, sizeof(path), "data_mods/z_mod");
+    assert(CreateDirectoryA(path, NULL));
+    root_file(path, sizeof(path), "data_mods/z_mod/new.wav");
+    write_bytes(path, "wav", 3);
+    assert(gfdm_mods_resolve("/data/new.wav", out, sizeof(out)));
+    assert(!strcmp(out, MODS_MOUNT "/z_mod/new.wav") && DeleteFileA(path));
+
+    /* Do not miss a new flat or nested PNG directory or a late-priority
+       merge on top of an earlier whole-file replacement. */
+    root_file(path, sizeof(path), "data_mods/z_mod/texture");
+    assert(CreateDirectoryA(path, NULL));
+    assert(!gfdm_mods_resolve("/data/texture.BiN", out, sizeof(out)));
+    assert(RemoveDirectoryA(path));
+    root_file(path, sizeof(path), "data_mods/a_mod/music.xml");
+    write_bytes(path, "<mdb/>", 6);
+    assert(!gfdm_mods_resolve("/data/texture.bin", out, sizeof(out)));
+    root_file(path, sizeof(path), "data_mods/z_mod/music.merged.xml");
+    write_bytes(path, "<mdb><added/></mdb>", 19);
+    assert(gfdm_mods_resolve("/data/music.XML", out, sizeof(out)));
+    assert(strstr(out, "/_cache/generated/"));
+    assert(gfdm_mods_resolve("/data/music.xml", out, sizeof(out)));
+    assert(strstr(out, "/_cache/generated/"));
+    write_bytes(path, "<wrong/>", 8);
+    assert(gfdm_mods_resolve("/data/music.xml", out, sizeof(out)));
+    assert(!strcmp(out, MODS_MOUNT "/a_mod/music.xml"));
+    write_bytes(path, "<mdb><added/></mdb>", 19);
+    assert(gfdm_mods_resolve("/data/music.xml", out, sizeof(out)));
+    assert(strstr(out, "/_cache/generated/"));
+    assert(DeleteFileA(path));
+    assert(gfdm_mods_resolve("/data/music.xml", out, sizeof(out)));
+    assert(!strcmp(out, MODS_MOUNT "/a_mod/music.xml"));
+    root_file(path, sizeof(path), "data_mods/a_mod/music.xml");
+    assert(DeleteFileA(path));
+
+    memset(long_name, 'x', sizeof(long_name));
+    memcpy(long_name, "/data/", 6);
+    strcpy(long_name + sizeof(long_name) - 5, ".xml");
+    assert(!gfdm_mods_resolve(long_name, out, sizeof(out)));
+    int n = MultiByteToWideChar(CP_ACP, 0, mods_root, -1, wide, MAX_PATH);
+    assert(n > 0 && n + 2 <= MAX_PATH);
+    wcscpy(wide + n - 1, L"/\x97f3");
+    assert(CreateDirectoryW(wide, NULL));
+    wchar_t file[MAX_PATH], roundtrip[MAX_PATH];
+    assert(wcslen(wide) + 10 < MAX_PATH);
+    wcscpy(file, wide);
+    wcscat(file, L"/wide.wav");
+    HANDLE handle = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    assert(handle != INVALID_HANDLE_VALUE && CloseHandle(handle));
+    bool representable = WideCharToMultiByte(CP_ACP, 0, wide, -1, path, MAX_PATH, NULL, NULL) &&
+        MultiByteToWideChar(CP_ACP, 0, path, -1, roundtrip, MAX_PATH) &&
+        !wcscmp(wide, roundtrip);
+    assert(gfdm_mods_resolve("/data/wide.wav", out, sizeof(out)) == representable);
+    assert(DeleteFileW(file) && RemoveDirectoryW(wide));
+}
+
 static void check_mod_overlay(void)
 {
     char path[MAX_PATH], a[MAX_PATH], b[MAX_PATH], out[MAX_PATH], cwd[MAX_PATH];
     assert(gfdm_mods_init(true) && !gfdm_mods_enabled());
     root_file(path,sizeof(path),"data_mods"); assert(CreateDirectoryA(path,NULL));
-    root_file(path,sizeof(path),"data_mods/z_mod"); assert(CreateDirectoryA(path,NULL));
-    root_file(path,sizeof(path),"data_mods/a_mod"); assert(CreateDirectoryA(path,NULL));
+    check_mod_discovery();
     root_file(a,sizeof(a),"data_mods/a_mod/file.bin");
     root_file(b,sizeof(b),"data_mods/z_mod/file.bin");
     write_bytes(a,"first",5); write_bytes(b,"second",6);
@@ -742,6 +851,7 @@ static void check_mod_overlay(void)
     assert(!strcmp(opened_name,"/data/file.bin"));
     root_file(path,sizeof(path),"data_mods/a_mod"); assert(RemoveDirectoryA(path));
     root_file(path,sizeof(path),"data_mods/z_mod"); assert(RemoveDirectoryA(path));
+    assert(!gfdm_mods_resolve("/data/music.xml", out, sizeof(out))); /* _cache only */
     char search[MAX_PATH];snprintf(search,sizeof(search),"%s/_cache/generated/*",mods_root);
     WIN32_FIND_DATAA item;HANDLE find=FindFirstFileA(search,&item);assert(find!=INVALID_HANDLE_VALUE);
     do {

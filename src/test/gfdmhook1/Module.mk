@@ -68,8 +68,8 @@ srcdir_gfdm-mods-test := src/test/gfdmhook1
 cppsrc_gfdm-mods-test := mods-test.cpp
 libs_gfdm-mods-test := gfdm-mod-codec
 ldflags_gfdm-mods-test := -ladvapi32
-cppflags_gfdm-mods-test := -I src/main/gfdmhook1/ifs/3rd_party/fmt/include -DNOMINMAX -DFMT_HEADER_ONLY
-cxxflags_gfdm-mods-test := -std=gnu++23 -O2 -Wall
+cppflags_gfdm-mods-test := $(gfdm_fmt_flags) -DNOMINMAX
+cxxflags_gfdm-mods-test := -std=gnu++23 -Wall
 
 endif
 

@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "gfdmhook1/mods.h"
+#include <wchar.h>
 #include "gfdmhook1/mod-codec.h"
 #include "hook/table.h"
 #include "imports/avs.h"
@@ -88,34 +88,6 @@ bool gfdm_mods_mount(void)
     return mods_mounted;
 }
 
-static bool mods_resolve_file(const char *name, char *output, size_t capacity)
-{
-    char relative[MAX_PATH], search[MAX_PATH], candidate[MAX_PATH];
-    char selected[MAX_PATH] = "";
-    WIN32_FIND_DATAA item;
-    if (!mods_enabled || !mods_mounted || !mods_relative(name, relative)) return false;
-    if (snprintf(search, sizeof(search), "%s/*", mods_root) >= sizeof(search)) return false;
-    HANDLE find = FindFirstFileA(search, &item);
-    if (find == INVALID_HANDLE_VALUE) return false;
-    do {
-        if (!(item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-            (item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-            !strcmp(item.cFileName, ".") || !strcmp(item.cFileName, "..") ||
-            !_stricmp(item.cFileName, "_cache")) continue;
-        if (selected[0] && _stricmp(selected, item.cFileName) <= 0) continue;
-        int n = snprintf(candidate, sizeof(candidate), "%s/%s/%s", mods_root, item.cFileName, relative);
-        if (n < 0 || n >= sizeof(candidate)) continue;
-        DWORD attr = GetFileAttributesA(candidate);
-        if (attr != INVALID_FILE_ATTRIBUTES &&
-            !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-            strcpy(selected, item.cFileName);
-    } while (FindNextFileA(find, &item));
-    FindClose(find);
-    if (!selected[0]) return false;
-    int n = snprintf(output, capacity, MODS_MOUNT "/%s/%s", selected, relative);
-    return n >= 0 && (size_t)n < capacity;
-}
-
 static int mods_read_base(void *context, unsigned char **data, size_t *size)
 { return mods_base_reader ? mods_base_reader(context,data,size) : -1; }
 
@@ -164,23 +136,25 @@ static void mods_codec_log(int level,const char *message)
 
 bool gfdm_mods_resolve(const char *name,char *output,size_t capacity)
 {
-    char relative[MAX_PATH],generated[MAX_PATH];
-    if(!mods_enabled||!mods_mounted||mods_processing||!mods_relative(name,relative))return false;
-    struct gfdm_mod_backend backend={(void *)name,mods_read_base,mods_xml_text,free,mods_codec_log};
-    mods_processing=true;
-    bool converted=gfdm_mod_convert(mods_root,relative,&backend,generated,sizeof(generated));
-    mods_processing=false;
-    if(converted) {
-        size_t root_length=strlen(mods_root);
-        if(!_strnicmp(generated,mods_root,root_length)&&(generated[root_length]=='/'||generated[root_length]=='\\')) {
-            int n=snprintf(output,capacity,MODS_MOUNT "%s",generated+root_length);
-            if(n>=0&&(size_t)n<capacity)
-                for(char *p=output;*p;p++)if(*p=='\\')*p='/';
-            return n>=0&&(size_t)n<capacity;
-        }
+    char relative[MAX_PATH], resolved[MAX_PATH];
+    if (!mods_enabled || !mods_mounted || mods_processing ||
+        !mods_relative(name, relative))
         return false;
-    }
-    return mods_resolve_file(name,output,capacity);
+
+    struct gfdm_mod_backend backend = {
+        (void *)name, mods_read_base, mods_xml_text, free, mods_codec_log};
+    mods_processing = true;
+    enum gfdm_mod_result result = gfdm_mod_resolve(
+        mods_root, relative, &backend, resolved, sizeof(resolved));
+    mods_processing = false;
+    if (result == GFDM_MOD_NONE)
+        return false;
+
+    size_t prefix = strlen(mods_root);
+    if (_strnicmp(resolved, mods_root, prefix) || resolved[prefix] != '/')
+        return false;
+    int n = snprintf(output, capacity, MODS_MOUNT "%s", resolved + prefix);
+    return n >= 0 && (size_t)n < capacity;
 }
 
 static int __cdecl mods_lstat(const char *name, struct avs_stat *stat)
