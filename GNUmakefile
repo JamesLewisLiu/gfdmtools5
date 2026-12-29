@@ -28,7 +28,8 @@ toolchain_32          := i686-w64-mingw32-
 
 gitrev                := $(shell git rev-parse HEAD)
 cppflags              := -I src -I src/main -I src/test -DGITREV=$(gitrev) -DGFDM_MOD=$(GFDM_MOD)
-# Size-oriented optimization with whole-program removal of unused code.
+# Keep LTO on the C modules. GCC MinGW can ICE during C++ constructor
+# alias analysis in the MOD codec, so its C++ units use -Os and section GC.
 # Set LTO=0 for toolchains without linker plugin support (use a fresh BUILDDIR).
 LTO                   ?= 1
 optflags              := -Os $(if $(filter 1,$(LTO)),-flto)
@@ -161,7 +162,7 @@ modules		:= $(dlls) $(exes) $(libs) $(avsdlls) $(avsexes) $(testdlls) $(testexes
 define t_moddefs
 
 cppflags_$3	+= $(cppflags) -DBUILD_MODULE=$3
-cxxflags_$3	+= $(cxxflags) $(optflags)
+cxxflags_$3	+= $(cxxflags) -Os
 cflags_$3	+= $(cflags)
 release: cflags_$3	+= $(cflags_release)
 release: cxxflags_$3	+= $(cxxflags_release)  # Add C++-specific release flags

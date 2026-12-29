@@ -19,7 +19,8 @@ Run `make packages` or `make tests` separately. Test EXEs run directly on Window
 `make build-docker` uses the same build graph. There is no x64 build target.
 Use a serial build because the inherited DLL/import-library rules can race during parallel linking.
 
-The x86 builds use size optimization and link-time optimization (LTO) by default.
+The x86 builds optimize for size and use link-time optimization (LTO) on C modules.
+The MOD C++ units use section garbage collection without LTO for MinGW compatibility.
 With an older linker or archiver, use `make -j1 LTO=0 GFDM_MOD=1 BUILDDIR=build/mod-no-lto all`
 (or `GFDM_MOD=0` for normal). Use fresh output directories after changing the
 compiler or optimization flags. The packages still link their runtimes statically

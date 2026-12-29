@@ -79,7 +79,8 @@ std::string hash(const void *data,size_t size)
     bool ok=CryptCreateHash(provider,CALG_SHA_256,0,0,&h) &&
         CryptHashData(h,static_cast<const BYTE*>(data),static_cast<DWORD>(size),0) &&
         CryptGetHashParam(h,HP_HASHVAL,digest.data(),&n,0);
-    if(h)CryptDestroyHash(h);CryptReleaseContext(provider,0);
+    if (h) CryptDestroyHash(h);
+    CryptReleaseContext(provider, 0);
     if(!ok)throw std::runtime_error("Cannot hash mod cache input");
     constexpr char digits[] = "0123456789abcdef";
     std::string out(digest.size() * 2, '0');
@@ -174,9 +175,11 @@ rapidxml::xml_node<> *xml_root(rapidxml::xml_document<> &doc)
 {
     rapidxml::xml_node<> *result=nullptr;
     for(auto n=doc.first_node();n;n=n->next_sibling())if(n->type()==rapidxml::node_element) {
-        if(result)throw std::runtime_error("XML must have one root element");result=n;
+        if (result) throw std::runtime_error("XML must have one root element");
+        result = n;
     }
-    if(!result)throw std::runtime_error("XML has no root element");return result;
+    if (!result) throw std::runtime_error("XML has no root element");
+    return result;
 }
 std::vector<char> xml_bytes(std::span<const unsigned char> bytes,const gfdm_mod_backend &backend)
 {

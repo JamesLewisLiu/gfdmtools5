@@ -124,7 +124,8 @@ static int mods_xml_text(const unsigned char *input,size_t size,unsigned char **
             if(text) {count=write(p,text,count);if(count>0)text[count]=0;}
         }
     }
-    if(p)destroy(p);free(memory);
+    if (p) destroy(p);
+    free(memory);
     if(!text||count<=0){free(text);return 0;}
     *output=text;*length=(size_t)count;return 1;
 }
