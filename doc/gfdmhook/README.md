@@ -125,6 +125,24 @@ another pad struck at the same time. A pulse missed by every sampler cannot
 be recovered. The hook does not change judgement windows, offsets, chart
 timing or the audio clock. GF, menu and system buttons retain level polling.
 
+### DM manual hit timing
+
+With the normal 60 Hz limiter, `timing.dm_subframe=true` (default) uses the
+first observed edge of each pad to reduce variation within one game update.
+The original 300 Hz song clock, note windows and saved offset remain intact.
+For manual candidates of an active pad only, the offset getter accounts for
+how long the press waited for bank 0. The middle fifth of the frame keeps the
+native value, with changes limited to two ticks in either direction (6.67 ms).
+Chords retain independent timestamps. The correction does not reconstruct
+hardware latency, compensate an entire missed frame or change audio playback.
+
+Only the checked PE32 game builds and 59.9 to 60.1 Hz limiter settings are
+eligible. GF, other callers, auto notes and unmatched builds retain the
+original path. For a one-session comparison use
+`gamestart-v6-dm.bat -p timing.dm_subframe=false`. With `-p timing.stats=true`
+the console also shows counts by signed delta correction from -2 to +2 ticks.
+These count lanes with a manual candidate on that frame, not scored notes.
+
 Naive uses Windows logical virtual-key codes. Dedicated arrow, Home/End,
 Page Up/Down and Insert/Delete keys keep extended navigation identities in
 both metadata and displayed names, even if the keyboard layout returns a

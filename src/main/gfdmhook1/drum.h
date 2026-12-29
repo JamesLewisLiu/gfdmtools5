@@ -6,6 +6,9 @@
 
 /* Only the six pad actions participate, never START, navigation or system
    switches. The async reader and game queries share the input lock. */
+static const uint32_t gfdm_drum_bits[] = {
+    1u << 10, 1u << 12, 1u << 14, 1u << 16, 1u << 18, 1u << 22};
+
 struct gfdm_drum_latch {
     uint32_t sampled;
     uint32_t reported;
@@ -17,8 +20,7 @@ static inline uint32_t gfdm_drum_sample(
     struct gfdm_drum_latch *latch, uint32_t state, bool consume,
     uint64_t now, uint64_t lifetime)
 {
-    static const uint32_t pads[] = {
-        1u << 10, 1u << 12, 1u << 14, 1u << 16, 1u << 18, 1u << 22};
+    const uint32_t *pads = gfdm_drum_bits;
     const uint32_t mask = pads[0] | pads[1] | pads[2] | pads[3] |
         pads[4] | pads[5];
     uint32_t current = state & mask;

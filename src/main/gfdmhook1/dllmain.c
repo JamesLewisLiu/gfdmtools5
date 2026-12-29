@@ -22,6 +22,7 @@
 #include "gfdmhook1/guitar.h"
 #include "gfdmhook1/card-state.h"
 #include "gfdmhook1/drum.h"
+#include "gfdmhook1/drum-phase.h"
 #include "gfdmhook1/layered.h"
 #include "gfdmhook1/lan.h"
 #include "gfdmhook1/logging.h"
@@ -174,6 +175,8 @@ static BOOL WINAPI gfdm_SwapBuffers(HDC hdc)
     if (!gfdm_display_main_dc(hdc) ||
         InterlockedCompareExchange(&presenting, 1, 0))
         return real_SwapBuffers != NULL ? real_SwapBuffers(hdc) : FALSE;
+    if (!gfdm_is_gf && gfdm_config.dm_subframe)
+        gfdm_drum_phase_end(gfdm_config.timing_stats);
     InterlockedIncrement(&gfdm_input_frame);
     gfdm_gl_present_count++;
     if (!gfdm_gl_present_logged) {
@@ -1194,6 +1197,8 @@ static const struct hook_symbol gfdm_audio_syms[] = {
 
 static void gfdm_apply_system_hooks(void)
 {
+    if (!gfdm_is_gf && gfdm_config.dm_subframe)
+        gfdm_drum_phase_apply(gfdm_profile->version);
     gfdm_lan_apply_hooks(gfdm_profile->version);
     gfdm_backup_apply_hooks(gfdm_profile->version);
     /* game.dll may be loaded after libsystem.dll, so scan all consumers. */
@@ -1375,6 +1380,15 @@ static uint32_t gfdm_read_input_state(bool consume_pads)
             (state & GFDM_EFFECT_REVERSE_P2) != 0);
     }
 
+    if (!gfdm_is_gf) {
+        uint64_t sample = gfdm_timing_now();
+        uint32_t previous = gfdm_pads.reported;
+        state = gfdm_drum_sample(&gfdm_pads, state, consume_pads, sample,
+            gfdm_timing_pad_lifetime());
+        if (consume_pads && gfdm_config.dm_subframe)
+            gfdm_drum_phase_capture(&gfdm_pads, previous, sample);
+    }
+
     /* Count only physical press edges. Keep the cumulative board counter
        independent of the game-facing consumption cursor. */
     if (gfdm_coin_update(&gfdm_coins, (state & (1u << 2)) != 0)) {
@@ -1398,10 +1412,6 @@ static uint32_t gfdm_read_input_state(bool consume_pads)
         first_update = false;
     }
 
-    if (!gfdm_is_gf) {
-        state = gfdm_drum_sample(&gfdm_pads, state, consume_pads,
-            gfdm_timing_now(), gfdm_timing_pad_lifetime());
-    }
     LeaveCriticalSection(&gfdm_input_lock);
     return state;
 }

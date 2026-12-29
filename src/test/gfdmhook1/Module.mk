@@ -21,6 +21,7 @@ ldflags_gfdm-cardio-test := -lhid -lsetupapi
 testexes += gfdm-timing-test
 srcdir_gfdm-timing-test := src/test/gfdmhook1
 src_gfdm-timing-test := timing-test.c
+libs_gfdm-timing-test := hook
 
 testexes += gfdm-guitar-test
 srcdir_gfdm-guitar-test := src/test/gfdmhook1

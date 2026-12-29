@@ -9,6 +9,9 @@
 #undef log_info
 #define log_info(...) printf(__VA_ARGS__)
 #include "gfdmhook1/timing.c"
+#undef log_warning
+#define log_warning(...) printf(__VA_ARGS__)
+#include "gfdmhook1/drum-phase.c"
 
 static void check_deadlines(uint64_t freq, float fps)
 {
@@ -105,6 +108,100 @@ static void check_stream(unsigned int width, bool skip)
         assert(before == after);
 }
 
+#if defined(__i386__)
+static int __cdecl fixture_offset(void)
+{
+    return 6;
+}
+
+/* Reproduce the three verified PE32 caller stack layouts without a game.
+   Pass the expected return address to the production check and set only
+   the candidate lane slot, with invalid lanes on either side. */
+static __attribute__((noinline)) int invoke_offset(unsigned int slot, unsigned int lane)
+{
+    int result;
+    const uint8_t **ret = &manual_return;
+    int (__cdecl *target)(void) = drum_user_offset;
+    __asm__ volatile (
+        "subl $64, %%esp\n\t"
+        "movl $-1, 20(%%esp)\n\t"
+        "movl $-1, 28(%%esp)\n\t"
+        "movl $-1, 32(%%esp)\n\t"
+        "movl %[lane], (%%esp,%[slot])\n\t"
+        "leal 1f, %%eax\n\t"
+        "movl %%eax, (%%ecx)\n\t"
+        "call *%%edx\n\t"
+        "1: addl $64, %%esp"
+        : "=&a"(result), "+c"(ret), "+d"(target)
+        : [slot]"r"(slot), [lane]"r"(lane)
+        : "memory", "cc");
+    return result;
+}
+#endif
+
+static void check_drum_phase(void)
+{
+    const uint32_t bits[] = {10, 12, 22, 14, 16, 18};
+    const uint64_t base = UINT64_C(1) << 48;
+    const uint64_t freq = 3000000;
+    struct gfdm_drum_latch pads = {0};
+    unsigned int checked = 0;
+
+    clock_hz = freq;
+#if defined(__i386__)
+    native_offset = fixture_offset;
+#endif
+    for (int v = 4; v <= 8; v++) {
+        unsigned int offset = v == 4 ? 20 : v <= 6 ? 28 : 32;
+        lane_offset = lane_store[drum_sites[v-4].layout][10];
+        assert(lane_offset == offset);
+        for (unsigned int lane = 0; lane < 6; lane++) {
+            for (unsigned int us = 0; us < 16667; us += 25) {
+                pads = (struct gfdm_drum_latch){0};
+                uint32_t key = 1u << bits[lane];
+                gfdm_drum_sample(&pads, key, false, base, freq/20);
+                uint64_t now = base + 3 * us;
+                gfdm_drum_sample(&pads, key, true, now, freq/20);
+                gfdm_drum_phase_capture(&pads, 0, now);
+                int expected = 6 - ((int)(us * 3 / 10000) - 2);
+                assert(drum_adjust(6, lane) == expected);
+                assert(drum_adjust(6, (lane + 1) % 6) == 6);
+                assert(drum_adjust(6, 6) == 6);
+#if defined(__i386__)
+                assert(invoke_offset(offset, lane) == expected);
+                assert(invoke_offset(offset, lane) == expected);
+                assert(invoke_offset(offset, (lane + 1) % 6) == 6);
+                assert(invoke_offset(offset, UINT_MAX) == 6);
+                assert(drum_user_offset() == 6); /* different return site */
+#endif
+                gfdm_drum_phase_capture(&pads, key, now + 50000);
+                assert(!phase.active);
+                checked++;
+            }
+        }
+    }
+
+    /* Two pads can arrive far apart during the same render interval.
+       Another JAMMA read cannot change either lane's published adjustment. */
+    pads = (struct gfdm_drum_latch){0};
+    gfdm_drum_sample(&pads, 1u << 10, false, base, freq/20);
+    gfdm_drum_sample(&pads, 0, false, base + 5000, freq/20);
+    gfdm_drum_sample(&pads, 1u << 22, true, base + 49999, freq/20);
+    gfdm_drum_phase_capture(&pads, 0, base + 49999);
+    gfdm_drum_sample(&pads, 1u << 10, false, base + 50001, freq/20);
+    assert(drum_adjust(6, 0) == 4 && drum_adjust(6, 2) == 8);
+    assert(drum_adjust(6, 1) == 6 && drum_adjust(6, 5) == 6);
+    assert(drum_adjust(INT_MIN, 0) == INT_MIN);
+    assert(drum_adjust(INT_MAX, 2) == INT_MAX);
+    gfdm_drum_phase_end(false);
+    assert(!phase.active);
+    drum_publish(&phase, &pads, 0, base + 210000, freq);
+    assert(!phase.active);
+    drum_publish(&phase, &pads, 0, base + 49999, 0);
+    assert(!phase.active);
+    printf("PASS: %u DM phase cases, caller sites, holds and chords\n", checked);
+}
+
 int main(void)
 {
     struct frame_clock unlimited;
@@ -115,6 +212,7 @@ int main(void)
     check_deadlines(10000000, 59.94f);
     check_deadlines(24000000, 144.0f);
     check_pads();
+    check_drum_phase();
     check_stream(8, false);
     check_stream(8, true);
     check_stream(20, false);

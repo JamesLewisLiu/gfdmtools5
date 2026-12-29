@@ -31,6 +31,7 @@ src_gfdmhook1 := \
     display.c \
     effect.c \
     dllmain.c \
+    drum-phase.c \
     guitar.c \
     lan.c \
     layered.c \

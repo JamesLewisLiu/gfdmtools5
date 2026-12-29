@@ -10,6 +10,7 @@
 #define PCBID_KEY "eamuse.pcbid"
 #define EAMID_KEY "eamuse.eamid"
 #define MCODE_KEY "security.mcode"
+#define DM_SUBFRAME_KEY "timing.dm_subframe"
 #define TIMING_STATS_KEY "timing.stats"
 #define KEYBOARD_KEY "input.keyboard"
 #define MODS_KEY "mods.enabled"
@@ -82,6 +83,8 @@ void gfdmhook1_config_init(struct cconfig *config, const char *default_mcode)
         KEYBOARD_KEY,
         false,
         "enable the default keyboard-to-panel mapping");
+    cconfig_util_set_bool(config, DM_SUBFRAME_KEY, true,
+        "use per-pad acquisition times for manual DrumMania judgement");
     cconfig_util_set_bool(config, TIMING_STATS_KEY, false,
         "periodically report presentation intervals and input sampling");
     cconfig_util_set_int(
@@ -136,6 +139,7 @@ void gfdmhook1_config_get(
         security_mcode_parse(default_mcode, &out->mcode);
     }
 
+    cconfig_util_get_bool(config, DM_SUBFRAME_KEY, &out->dm_subframe, true);
     cconfig_util_get_bool(config, TIMING_STATS_KEY, &out->timing_stats, false);
     cconfig_util_get_bool(config, KEYBOARD_KEY, &out->keyboard, false);
 #if GFDM_MOD
@@ -155,6 +159,9 @@ void gfdmhook1_config_get(
         log_warning("Invalid %s, using 60 Hz", FRAME_RATE_LIMIT_KEY);
         out->frame_rate_limit = 60.0f;
     }
+    /* The five tick bins below the DM manual call site assume 60 Hz. */
+    if (!(out->frame_rate_limit >= 59.9f && out->frame_rate_limit <= 60.1f))
+        out->dm_subframe = false;
     if (!cconfig_util_get_int(
             config, FORCED_REFRESH_RATE_KEY, &out->forced_refresh_rate, 60)) {
         log_warning("Invalid %s, using 60 Hz", FORCED_REFRESH_RATE_KEY);

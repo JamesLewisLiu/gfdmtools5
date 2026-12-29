@@ -52,6 +52,11 @@ static void frame_advance(struct frame_clock *clock, uint64_t now)
     }
 }
 
+uint64_t gfdm_timing_frequency(void)
+{
+    return frequency;
+}
+
 uint64_t gfdm_timing_now(void)
 {
     LARGE_INTEGER time;

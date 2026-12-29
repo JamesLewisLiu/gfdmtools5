@@ -28,6 +28,20 @@ static void check_configured_ids(void)
 
     gfdmhook1_config_init(config, model);
     gfdmhook1_config_get(&result, config, model);
+    assert(result.dm_subframe);
+    cconfig_set2(config, "timing.dm_subframe", "false");
+    gfdmhook1_config_get(&result, config, model);
+    assert(!result.dm_subframe);
+    cconfig_set2(config, "timing.dm_subframe", "true");
+    cconfig_set2(config, "gfx.frame_rate_limit", "0");
+    gfdmhook1_config_get(&result, config, model);
+    assert(!result.dm_subframe);
+    cconfig_set2(config, "gfx.frame_rate_limit", "120");
+    gfdmhook1_config_get(&result, config, model);
+    assert(!result.dm_subframe);
+    cconfig_set2(config, "gfx.frame_rate_limit", "59.94");
+    gfdmhook1_config_get(&result, config, model);
+    assert(result.dm_subframe);
     assert(memcmp(&result.pcbid, &security_id_default, sizeof(pcbid)) == 0);
     assert(memcmp(&result.eamid, &security_id_default, sizeof(eamid)) == 0);
 
