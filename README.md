@@ -29,6 +29,13 @@ and preserve the original exported interfaces.
 GitHub Actions checks both sets of five packages, the Windows x86 tests and seventeen Python exporter fixtures.
 The workflow is `.github/workflows/build-gfdm.yaml`. Local validation and online Actions results are recorded separately.
 
+After both variants pass, each push or manual run publishes a separate
+[GitHub pre-release](https://github.com/JamesLewisLiu/gfdmtools5/releases)
+tagged `ci-<run-id>-<attempt>` at the tested commit. Re-runs get a new tag.
+Choose one of the ten `gfdm-v<4-8>-<normal|mod>-x86.zip` packages and verify
+it against `SHA256SUMS.txt`. Pull requests run the checks without publishing.
+The latest stable release stays unchanged.
+
 ## One build for both resource layouts
 
 The `gfdm` branch builds the same x86 tools for original packed installs and
