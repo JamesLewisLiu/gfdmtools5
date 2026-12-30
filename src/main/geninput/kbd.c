@@ -12,6 +12,7 @@
 #include <stdlib.h>
 
 #include "geninput/hid.h"
+#include "geninput/hid-mgr.h"
 #include "geninput/kbd-data.h"
 #include "geninput/kbd.h"
 
@@ -169,14 +170,17 @@ static void kbd_handle_event(struct hid_ri *hid_ri, const RAWINPUT *ri)
 
     value = (ri->data.keyboard.Flags & RI_KEY_BREAK) == 0;
 
+    size_t control = ri->data.keyboard.MakeCode;
     if (ri->data.keyboard.Flags & RI_KEY_E0) {
-        if (ri->data.keyboard.MakeCode < kbd_ext_nusages) {
-            kbd->state[ri->data.keyboard.MakeCode + kbd_basic_nusages] = value;
-        }
-    } else if (!(ri->data.keyboard.Flags & RI_KEY_E1)) {
-        if (ri->data.keyboard.MakeCode < kbd_basic_nusages) {
-            kbd->state[ri->data.keyboard.MakeCode] = value;
-        }
+        if (control >= kbd_ext_nusages)
+            return;
+        control += kbd_basic_nusages;
+    } else if ((ri->data.keyboard.Flags & RI_KEY_E1) || control >= kbd_basic_nusages) {
+        return;
+    }
+    if (kbd->state[control] != value) {
+        kbd->state[control] = value;
+        hid_notify_control(hid_ri->stub, control);
     }
 }
 

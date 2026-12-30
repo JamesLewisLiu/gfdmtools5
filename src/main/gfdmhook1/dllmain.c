@@ -1536,8 +1536,7 @@ static HRESULT gfdm_read_jamma(void *ctx, uint32_t *state)
        to block. An immediately completed emulated IOCTL makes it spin at
        tens of thousands of reads per second, holding the input lock and
        starving the game thread. Yield before sampling, outside that lock. */
-    gfdm_timing_wait_input();
-    input = gfdm_read_input_state(false);
+    input = gfdm_timing_read_jamma(gfdm_read_input_state);
 
     /* P3IO's JAMMA system inputs are not the compact libdevice bits:
        bit 4 = TEST, bit 5 = COIN, bit 6 = SERVICE.  Keep the game button
@@ -1674,6 +1673,26 @@ static const struct p3io_ops gfdm_p3io_ops = {
     .get_roundplug = gfdm_get_roundplug,
 };
 
+static void gfdm_setup_input_event(void)
+{
+    /* Resolve the extension after the mapper has loaded. Older geninput
+       versions retain their original polling path without a new import. */
+    if (!gfdm_config.jamma_events) {
+        log_info("GFDM JAMMA: periodic polling selected");
+        return;
+    }
+    HMODULE input = GetModuleHandleA("geninput.dll");
+    HANDLE (__cdecl *open_event)(bool) =
+        input ? (void *)GetProcAddress(input, "open_input_event") : NULL;
+    HANDLE event = open_event ? open_event(gfdm_keyboard) : NULL;
+    if (event) {
+        gfdm_timing_set_input_event(event);
+        log_info("GFDM JAMMA: input events and periodic polling active");
+    } else {
+        log_info("GFDM JAMMA: no input event, retaining periodic polling");
+    }
+}
+
 static void gfdm_init(void)
 {
     struct cconfig *config;
@@ -1743,6 +1762,7 @@ static void gfdm_init(void)
     input_init(crt_thread_create, crt_thread_join, crt_thread_destroy);
     gfdm_setup_eamio();
     gfdm_mapper_loaded = mapper_config_load(gfdm_is_gf ? "gf" : "dm");
+    gfdm_setup_input_event();
     log_info(
         "GFDM %s input mapping %s",
         gfdm_is_gf ? "GF" : "DM",

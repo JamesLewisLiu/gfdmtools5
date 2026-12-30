@@ -367,9 +367,23 @@ static void test_mapping_and_capture(void)
     action.value_min = action.value_max = 1;
     mapper_impl_set_action_map(mapper, 0, 0, 3, &action);
     mapper_impl_set_action_map(mapper, 1, 0, 4, &action);
+    mapper_inst = mapper;
+    HANDLE wake = open_input_event(false);
+    assert(wake);
+    send_message(0, MIM_DATA, 0xf8); /* MIDI clock */
+    send_message(0, MIM_DATA, 0xfe); /* active sensing */
+    send_message(0, MIM_DATA, 0x007f3b99); /* unbound note */
+    send_message(0, MIM_DATA, 0x007f3c98); /* other channel */
+    send_message(1, MIM_DATA, 0x007f3c99); /* other port */
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
     test_now = 100;
     send_message(0, MIM_MOREDATA, 0x007F3C99);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
     send_message(0, MIM_DATA, 0x00003C99);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    assert(CloseHandle(wake));
+    mapper_inst = NULL;
     assert(mapper_impl_update(mapper) == 24);
     assert(mapper_impl_update(mapper) == 24);
     test_now = 120;

@@ -284,11 +284,32 @@ whichever is smaller, restarts the schedule to avoid catch-up bursts.
 The final 0.75 ms is reserved for a short spin on the high-resolution path.
 The legacy fallback uses Sleep and a 2 ms guard.
 
-P3IO JAMMA reads request a separate one millisecond wait before sampling.
-The native asynchronous reader relies on a blocking interrupt read. Completing
-every emulated read immediately otherwise spins and contends with game input
-consumers. This wait is outside the input lock and independent of the graphics
-frame rate limit.
+The P3IO JAMMA worker waits outside the input lock. It requests a 1 ms
+periodic check, independent of rendering. With `timing.jamma_events=true`
+(default), a mapped keyboard or mouse change, changed report from a mapped
+USB device, or relevant MIDI message can wake the worker sooner. A wake
+requests a fresh sample. It cannot inject a press, consume a DM hit, advance
+MIDI from a callback, or postpone the pending timer. Notification bursts
+can add at most one early poll per timer and one per 1.5 ms. The timer
+covers missing events, Naive input through GetAsyncKeyState, and MIDI
+pulse deadlines. Driver and scheduler delays still apply.
+
+After 50 ms without active digital input the worker can combine two quiet
+samples into one hardware reply. It only does this on a regular high-resolution
+timer wake within 2 ms of the previous reply. It still samples on both wakes
+and reports activity immediately. There is no extra wait for a pressed button,
+a release, or a direct game read. The reader keeps getting regular updates
+even while idle. Avoid removing its wait, since an unbounded loop can starve
+the game thread.
+
+Use the matching geninput.dll and gfdmhook1.dll together. The optional
+`open_input_event` export snapshots the loaded bindings. An older input
+DLL, no bindings, or a relative, offline or unidentified analog axis keeps
+the previous periodic path. This avoids integrating a relative control more
+than once. For a one-session comparison with the previous limiter use
+`gamestart-v6-dm.bat -p timing.jamma_events=false`. The switch is independent
+of DM subframe judgement. Restart after changing bindings.
+
 Keep `gfx.frame_rate_limit=60` for normal play. A value of zero disables the
 OpenGL limiter and can make frame-driven game logic run too fast once input
 polling no longer limits performance; `gfx.forced_refresh_rate` alone does not
@@ -297,7 +318,9 @@ limit the OpenGL presentation rate.
 For a one-run check add `-p timing.stats=true` to the game launcher. Every
 300 main-window swaps the console reports mean and maximum intervals after
 SwapBuffers, the count over 25 ms, and the JAMMA worker wake count and
-maximum gap. Startup, loading, pauses and window switches are included.
+maximum gap. The `early` count is a subset of wakes. Subtract `idle merges`
+from wakes to estimate completed JAMMA reads. A merged read can straddle
+two reporting periods. Startup, loading, pauses and window switches are included.
 These are process measurements, not display scan-out or hit latency.
 Statistics default to off. Leave `-Y` off when comparing timings.
 

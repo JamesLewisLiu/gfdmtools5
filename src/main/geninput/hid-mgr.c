@@ -15,10 +15,69 @@ struct hid_stub {
     struct hid *hid;
     uintptr_t io_key;
     bool io_recheck;
+    bool watched;
 };
 
 static CRITICAL_SECTION hid_mgr_cs;
 static struct hid_stub *hid_stubs;
+static struct hid_stub *naive_stub;
+
+/* A WinMM callback cannot acquire hid_mgr_cs. The subscription lock is
+   innermost. Its holders never query a device, mapper or multimedia API. */
+static SRWLOCK watch_lock = SRWLOCK_INIT;
+static struct hid_watch *watched;
+static size_t nwatched;
+static HANDLE wake_event;
+
+HANDLE hid_mgr_subscribe(struct hid_watch *bindings, size_t count)
+{
+    HANDLE copy = NULL;
+    AcquireSRWLockExclusive(&watch_lock);
+    if (!wake_event && count)
+        wake_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (count && wake_event && DuplicateHandle(GetCurrentProcess(), wake_event,
+            GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0)) {
+        struct hid_watch *old = watched;
+        watched = bindings;
+        nwatched = count;
+        bindings = old;
+    } else {
+        copy = NULL;
+        if (!count)
+            nwatched = 0;
+    }
+    for (struct hid_stub *s = hid_stubs; s; s = s->next)
+        s->watched = false;
+    for (size_t i = 0; i < nwatched; ++i)
+        watched[i].stub->watched = true;
+    ReleaseSRWLockExclusive(&watch_lock);
+    free(bindings);
+    return copy;
+}
+
+void hid_notify_control(struct hid_stub *stub, size_t control)
+{
+    AcquireSRWLockShared(&watch_lock);
+    if (stub && stub->watched) {
+        for (size_t i = 0; i < nwatched; ++i) {
+            if (watched[i].stub == stub &&
+                (control == SIZE_MAX || watched[i].control == control)) {
+                SetEvent(wake_event);
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&watch_lock);
+}
+
+void hid_notify_key(UINT key)
+{
+    if (key && key < 255) {
+        hid_notify_control(naive_stub, key);
+        if (key == VK_RETURN)
+            hid_notify_control(naive_stub, KBD_NAIVE_KEYPAD_ENTER);
+    }
+}
 
 static bool hid_stub_check(struct hid_stub *stub, bool ok);
 
@@ -30,7 +89,8 @@ void hid_mgr_init(void)
     hid_stubs = NULL;
 
     kbd_naive_create(&hid);
-    hid_stub_attach(hid_mgr_get_named_stub(KBD_NAIVE_DEV_NODE), hid);
+    naive_stub = hid_mgr_get_named_stub(KBD_NAIVE_DEV_NODE);
+    hid_stub_attach(naive_stub, hid);
 }
 
 struct hid_stub *hid_mgr_get_first_stub(void)
@@ -60,6 +120,7 @@ struct hid_stub *hid_mgr_get_named_stub(const char *dev_node)
     pos->hid = NULL;
     pos->io_key = 0;
     pos->io_recheck = false;
+    pos->watched = false;
 
     hid_stubs = pos;
 
@@ -80,6 +141,16 @@ void hid_mgr_fini(void)
 {
     struct hid_stub *next;
     struct hid_stub *pos;
+
+    /* MIDI, Raw and USB producers have already stopped. Caller-owned
+       duplicates remain valid but cannot signal a future input session. */
+    if (wake_event)
+        CloseHandle(wake_event);
+    wake_event = NULL;
+    free(watched);
+    watched = NULL;
+    nwatched = 0;
+    naive_stub = NULL;
 
     for (pos = hid_stubs; pos != NULL; pos = next) {
         next = pos->next;
@@ -130,6 +201,22 @@ void hid_stub_detach(struct hid_stub *stub)
 bool hid_stub_owns(const struct hid_stub *stub, const struct hid *hid)
 {
     return stub->hid == hid;
+}
+
+bool hid_stub_control_absolute(const struct hid_stub *stub, size_t index)
+{
+    size_t n = 0;
+    if (!stub->hid || !hid_get_controls(stub->hid, NULL, &n) ||
+        index >= n || n > SIZE_MAX / sizeof(struct hid_control))
+        return false;
+
+    struct hid_control *controls = malloc(n * sizeof(*controls));
+    if (!controls)
+        return false;
+    bool absolute = hid_get_controls(stub->hid, controls, &n) &&
+        index < n && !(controls[index].flags & HID_FLAG_RELATIVE);
+    free(controls);
+    return absolute;
 }
 
 bool hid_stub_is_attached(struct hid_stub *stub)
@@ -237,7 +324,10 @@ struct hid_fd *hid_mgr_io_complete(
 
         struct hid_fd *fd = (struct hid_fd *) s->hid;
         if (!*error) {
+            fd->input_changed = false;
             if (hid_fd_handle_completion(fd, ovl, nbytes)) {
+                if (fd->input_changed && s->watched)
+                    SetEvent(wake_event);
                 return NULL;
             }
             *error = GetLastError();
@@ -251,6 +341,8 @@ struct hid_fd *hid_mgr_io_complete(
         s->io_key = 0;
         s->io_recheck = false;
         s->hid = NULL;
+        if (s->watched)
+            SetEvent(wake_event);
         return fd;
     }
 

@@ -33,6 +33,11 @@ struct mapped_light {
 
 extern struct mapper *mapper_inst;
 
+/* Optional extension. After configuring the mapper, obtain a SYNCHRONIZE
+   handle to the shared, coalescing auto-reset event. The caller closes the
+   returned handle. Missing support or a NULL result requires polling. */
+HANDLE __cdecl open_input_event(bool keyboard_fallback);
+
 void action_iter_get_mapping(action_iter_t iter, struct mapped_action *ma);
 uint8_t action_iter_get_action(action_iter_t iter);
 uint8_t action_iter_get_page(action_iter_t iter);

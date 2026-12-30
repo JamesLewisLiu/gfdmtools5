@@ -11,6 +11,7 @@
 #define EAMID_KEY "eamuse.eamid"
 #define MCODE_KEY "security.mcode"
 #define DM_SUBFRAME_KEY "timing.dm_subframe"
+#define JAMMA_EVENTS_KEY "timing.jamma_events"
 #define TIMING_STATS_KEY "timing.stats"
 #define KEYBOARD_KEY "input.keyboard"
 #define MODS_KEY "mods.enabled"
@@ -85,6 +86,8 @@ void gfdmhook1_config_init(struct cconfig *config, const char *default_mcode)
         "enable the default keyboard-to-panel mapping");
     cconfig_util_set_bool(config, DM_SUBFRAME_KEY, true,
         "use per-pad acquisition times for manual DrumMania judgement");
+    cconfig_util_set_bool(config, JAMMA_EVENTS_KEY, true,
+        "wake the JAMMA reader on input and coalesce idle replies");
     cconfig_util_set_bool(config, TIMING_STATS_KEY, false,
         "periodically report presentation intervals and input sampling");
     cconfig_util_set_int(
@@ -140,6 +143,7 @@ void gfdmhook1_config_get(
     }
 
     cconfig_util_get_bool(config, DM_SUBFRAME_KEY, &out->dm_subframe, true);
+    cconfig_util_get_bool(config, JAMMA_EVENTS_KEY, &out->jamma_events, true);
     cconfig_util_get_bool(config, TIMING_STATS_KEY, &out->timing_stats, false);
     cconfig_util_get_bool(config, KEYBOARD_KEY, &out->keyboard, false);
 #if GFDM_MOD

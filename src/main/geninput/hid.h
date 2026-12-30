@@ -96,6 +96,7 @@ struct hid_ri_vtbl {
 
 struct hid_ri {
     const struct hid_ri_vtbl *vptr;
+    struct hid_stub *stub;
 };
 
 wchar_t *hid_ri_init_name(const GUID *class_guid, const char *dev_node);
@@ -119,6 +120,8 @@ struct hid_fd_vtbl {
 struct hid_fd {
     const struct hid_fd_vtbl *vptr;
     uint16_t vid, pid;
+    /* Set only for an IN report whose bytes changed. */
+    bool input_changed;
 };
 
 #define hid_fd_handle_completion(hid_fd, ovl, nbytes) \

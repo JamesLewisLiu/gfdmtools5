@@ -18,6 +18,10 @@ src_gfdm-cardio-test := cardio-test.c
 libs_gfdm-cardio-test := util
 ldflags_gfdm-cardio-test := -lhid -lsetupapi
 
+testexes += gfdm-jamma-test
+srcdir_gfdm-jamma-test := src/test/gfdmhook1
+src_gfdm-jamma-test := jamma-test.c
+
 testexes += gfdm-timing-test
 srcdir_gfdm-timing-test := src/test/gfdmhook1
 src_gfdm-timing-test := timing-test.c

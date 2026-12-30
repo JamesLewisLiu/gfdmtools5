@@ -13,6 +13,7 @@
 #include <wchar.h>
 
 #include "geninput/hid.h"
+#include "geninput/hid-mgr.h"
 #include "geninput/mouse.h"
 
 #include "util/defs.h"
@@ -251,12 +252,20 @@ static void mouse_handle_event(struct hid_ri *hid_ri, const RAWINPUT *ri)
                      &m->values[MOUSE_CTL_WHEEL], tmp + dwheel, tmp) != tmp);
     }
 
+    if (dx) hid_notify_control(hid_ri->stub, MOUSE_CTL_X);
+    if (dy) hid_notify_control(hid_ri->stub, MOUSE_CTL_Y);
+    if (ri->data.mouse.usButtonFlags & RI_MOUSE_WHEEL)
+        hid_notify_control(hid_ri->stub, MOUSE_CTL_WHEEL);
+
     for (i = 0; i < 5; i++) {
+        long previous = m->values[i];
         if (ri->data.mouse.usButtonFlags & mouse_down_flg[i]) {
             m->values[i] = 1;
         } else if (ri->data.mouse.usButtonFlags & mouse_up_flg[i]) {
             m->values[i] = 0;
         }
+        if (previous != m->values[i])
+            hid_notify_control(hid_ri->stub, i);
     }
 }
 

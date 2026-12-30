@@ -17,6 +17,7 @@ struct gfdmhook1_config {
     struct security_mcode mcode;
     bool keyboard;
     bool timing_stats;
+    bool jamma_events;
     bool dm_subframe;
     bool cardio;
     bool mods;

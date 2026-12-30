@@ -341,7 +341,8 @@ hid_generic_handle_event(struct hid_fd *hid_fd, OVERLAPPED *ovl, size_t nbytes)
     /* The dispatcher exchanges the report buffers. No IOCP failure path
        should format, log or close a handle while the manager is locked. */
     if (ovl != &hg->input.ovl || !nbytes ||
-        !hid_meta_in_dispatch(&hg->meta_in, &hg->in_buf, nbytes)) {
+        !hid_meta_in_dispatch(&hg->meta_in, &hg->in_buf, nbytes,
+                              &hid_fd->input_changed)) {
         SetLastError(ERROR_INVALID_DATA);
         return false;
     }

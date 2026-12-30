@@ -29,9 +29,12 @@ static void check_configured_ids(void)
     gfdmhook1_config_init(config, model);
     gfdmhook1_config_get(&result, config, model);
     assert(result.dm_subframe);
+    assert(result.jamma_events);
+    cconfig_set2(config, "timing.jamma_events", "false");
     cconfig_set2(config, "timing.dm_subframe", "false");
     gfdmhook1_config_get(&result, config, model);
     assert(!result.dm_subframe);
+    assert(!result.jamma_events);
     cconfig_set2(config, "timing.dm_subframe", "true");
     cconfig_set2(config, "gfx.frame_rate_limit", "0");
     gfdmhook1_config_get(&result, config, model);

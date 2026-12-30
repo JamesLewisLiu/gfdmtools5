@@ -107,11 +107,57 @@ static void test_raw_input(void)
     struct hid_stub *mouse = hid_mgr_get_named_stub("raw-mouse");
     struct hid_stub *naive = hid_mgr_get_named_stub(KBD_NAIVE_DEV_NODE);
     assert(raw_list_calls == 4 && raw_name_reads == 2 && raw_opens == 2);
+    mapper_inst = mapper_impl_create();
+    assert(!open_input_event(false));
+    struct mapped_action map = {.hid = naive, .control_no = 'A',
+        .value_min = 1, .value_max = 1};
+    mapper_impl_set_action_map(mapper_inst, 0, 0, 3, &map);
+    map.hid = kbd;
+    map.control_no = 30;
+    mapper_impl_set_action_map(mapper_inst, 1, 0, 4, &map);
+    map.hid = mouse;
+    map.control_no = 0;
+    mapper_impl_set_action_map(mapper_inst, 2, 0, 5, &map);
+    HANDLE wake = open_input_event(false);
+    assert(wake && WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+
+    /* Devices without stable names cannot get a per-device Raw mapping.
+       Their virtual keys can still wake Naive, whose actual state always
+       comes from GetAsyncKeyState, including while in the background. */
     raw_packet.header.dwType = RIM_TYPEKEYBOARD;
+    raw_packet.header.hDevice = (HANDLE) 4;
+    raw_packet.data.keyboard.VKey = 'B';
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    raw_packet.data.keyboard.VKey = 'A';
+    for (int i = 0; i < 100; ++i)
+        ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    assert(mapper_impl_update(mapper_inst) == 0);
+    test_keys['A'] = (SHORT) 0x8000;
+    assert(mapper_impl_update(mapper_inst) == 8);
+    test_keys['A'] = 0;
+    raw_packet.header.hDevice = NULL;
+    raw_packet.data.keyboard.Flags = RI_KEY_BREAK;
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    assert(mapper_impl_update(mapper_inst) == 0);
+
+    /* A Raw binding uses its own handle and scan code, not the VK. */
+    raw_packet.data.keyboard.VKey = 'B';
+    raw_packet.data.keyboard.Flags = 0;
+    raw_packet.data.keyboard.MakeCode = 31;
+    raw_packet.header.hDevice = (HANDLE) 1;
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
     raw_packet.header.hDevice = (HANDLE) 1;
     raw_packet.data.keyboard.MakeCode = 30;
     ri_handle_msg(NULL);
     assert(hid_stub_get_value(kbd, 30, &value) && value);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    ri_handle_msg(NULL); /* No change */
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
     for (int i = 0; i < 100; i++) {
         ri_device_change(GIDC_ARRIVAL, (HANDLE) 1);
         ri_device_change(GIDC_ARRIVAL, (HANDLE) 3);
@@ -151,12 +197,71 @@ static void test_raw_input(void)
     memset(&raw_packet, 0, sizeof(raw_packet));
     raw_packet.header.dwType = RIM_TYPEMOUSE;
     raw_packet.header.hDevice = (HANDLE) 2;
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    raw_packet.data.mouse.lLastX = 11;
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    raw_packet.data.mouse.lLastX = 0;
     raw_packet.data.mouse.usButtonFlags = RI_MOUSE_BUTTON_1_DOWN;
     ri_handle_msg(NULL);
     assert(hid_stub_get_value(mouse, 0, &value) && value);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+
+    /* Reopen after a configuration change. Duplicates observe a single
+       auto-reset signal and remain valid after manager shutdown. */
+    memset(&raw_packet, 0, sizeof(raw_packet));
+    raw_packet.header.dwType = RIM_TYPEKEYBOARD;
+    raw_packet.data.keyboard.VKey = VK_F1;
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    HANDLE duplicate = open_input_event(true);
+    assert(duplicate && duplicate != wake);
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(duplicate, 0) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    assert(CloseHandle(duplicate));
+    ri_handle_msg(NULL);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    /* Relative controls must not be consumed or integrated by probing
+       subscriptions. Offline and unavailable axes stay poll-only. */
+    mapper_impl_set_nanalogs(mapper_inst, 1);
+    struct mapped_analog axis = {mouse, MOUSE_CTL_X};
+    assert(mapper_impl_set_analog_map(mapper_inst, 0, &axis));
+    assert(!open_input_event(true));
+    assert(hid_stub_get_value(mouse, MOUSE_CTL_X, &value) && value == 11);
+    hid_notify_key(VK_F1);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    axis.hid = hid_mgr_get_named_stub("test:offline-axis");
+    assert(mapper_impl_set_analog_map(mapper_inst, 0, &axis));
+    assert(!open_input_event(false));
+    axis.hid = kbd;
+    axis.control_no = SIZE_MAX;
+    assert(mapper_impl_set_analog_map(mapper_inst, 0, &axis));
+    assert(!open_input_event(false) && hid_stub_is_attached(kbd));
+    axis.control_no = 31;
+    assert(mapper_impl_set_analog_map(mapper_inst, 0, &axis));
+    HANDLE absolute = open_input_event(false);
+    assert(absolute);
+    hid_notify_control(kbd, 31);
+    assert(WaitForSingleObject(absolute, 0) == WAIT_OBJECT_0);
+    assert(CloseHandle(absolute));
+    mapper_impl_destroy(mapper_inst);
+    mapper_inst = NULL;
     ri_fini();
     assert(!hid_stub_is_attached(mouse) && !hid_stub_is_attached(kbd));
     assert(hid_stub_is_attached(naive));
     hid_mgr_fini();
+    hid_mgr_init();
+    mapper_inst = mapper_impl_create();
+    HANDLE next = open_input_event(true);
+    assert(next);
+    hid_notify_key(VK_RETURN);
+    assert(WaitForSingleObject(next, 0) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    assert(CloseHandle(wake) && CloseHandle(next));
+    mapper_impl_destroy(mapper_inst);
+    mapper_inst = NULL;
+    hid_mgr_fini();
+    puts("PASS: auto-reset wake hints, Naive, Raw, poll-only and restart");
     puts("PASS: Raw Input count races, empty paths, hotplug, binding and stale packets");
 }

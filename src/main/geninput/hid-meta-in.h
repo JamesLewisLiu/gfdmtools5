@@ -33,7 +33,7 @@ struct hid_meta_in {
 
 bool hid_meta_in_init(struct hid_meta_in *meta, PHIDP_PREPARSED_DATA ppd);
 bool hid_meta_in_dispatch(
-    struct hid_meta_in *meta, uint8_t **bytes, size_t nbytes);
+    struct hid_meta_in *meta, uint8_t **bytes, size_t nbytes, bool *changed);
 size_t hid_meta_in_get_buffer_size(const struct hid_meta_in *meta);
 const struct hid_control *
 hid_meta_in_get_controls(const struct hid_meta_in *meta);

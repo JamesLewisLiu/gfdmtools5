@@ -325,7 +325,7 @@ hid_meta_in_lookup_report(struct hid_meta_in *meta, uint8_t report_id)
 }
 
 bool hid_meta_in_dispatch(
-    struct hid_meta_in *meta, uint8_t **bytes, size_t nbytes)
+    struct hid_meta_in *meta, uint8_t **bytes, size_t nbytes, bool *changed)
 {
     struct hid_report_in *r;
     uint8_t report_id;
@@ -343,6 +343,7 @@ bool hid_meta_in_dispatch(
         return false;
     }
 
+    *changed = !r->bytes || r->nbytes != nbytes || memcmp(r->bytes, *bytes, nbytes) != 0;
     return hid_report_in_exchange(r, bytes, nbytes);
 }
 

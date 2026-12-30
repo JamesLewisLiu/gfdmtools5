@@ -54,3 +54,4 @@ EXPORTS
     mapper_read_analog
     mapper_update
     mapper_write_light
+    open_input_event

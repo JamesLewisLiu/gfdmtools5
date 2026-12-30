@@ -9,6 +9,18 @@
 
 #include "geninput/hid.h"
 
+/* A subscription contains only stable stub references and control indices.
+   Event producers must not traverse a mapper or sample input themselves. */
+struct hid_watch {
+    struct hid_stub *stub;
+    size_t control;
+};
+
+/* Takes ownership of bindings, even on failure. */
+HANDLE hid_mgr_subscribe(struct hid_watch *bindings, size_t count);
+void hid_notify_control(struct hid_stub *stub, size_t control);
+void hid_notify_key(UINT key);
+
 void hid_mgr_init(void);
 void hid_mgr_lock(void);
 void hid_mgr_unlock(void);
@@ -24,6 +36,8 @@ bool hid_stub_get_name(struct hid_stub *stub, wchar_t *name, size_t *nchars);
 /* Internal identity check. Call while holding the HID manager lock. */
 bool hid_stub_owns(const struct hid_stub *stub, const struct hid *hid);
 bool hid_stub_is_attached(struct hid_stub *stub);
+/* Query metadata under hid_mgr_lock without binding, polling or detaching. */
+bool hid_stub_control_absolute(const struct hid_stub *stub, size_t index);
 bool hid_stub_get_device_usage(struct hid_stub *stub, uint32_t *usage);
 bool hid_stub_get_controls(
     struct hid_stub *stub, struct hid_control *controls, size_t *ncontrols);

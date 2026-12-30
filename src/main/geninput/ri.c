@@ -112,6 +112,7 @@ static void ri_add(HANDLE device, DWORD type)
         (i < ri_ndevs && ri_handles[i].type == type &&
          hid_stub_owns(stub, (struct hid *) ri_handles[i].input));
     if (available) {
+        input->stub = stub;
         hid_stub_attach(stub, (struct hid *) input);
     }
     hid_mgr_unlock();
@@ -197,11 +198,8 @@ void ri_handle_msg(HRAWINPUT msg)
         }
         return;
     }
-    if (bytes < sizeof(ri.header) || !ri.header.hDevice) {
-        return;
-    }
-    size_t i = ri_find(ri.header.hDevice);
-    if (i == ri_ndevs || ri.header.dwType != ri_handles[i].type) {
+    if (bytes < sizeof(ri.header) ||
+        (ri.header.dwType != RIM_TYPEKEYBOARD && ri.header.dwType != RIM_TYPEMOUSE)) {
         return;
     }
     size_t payload = ri.header.dwType == RIM_TYPEKEYBOARD ?
@@ -210,12 +208,27 @@ void ri_handle_msg(HRAWINPUT msg)
         return;
     }
 
-    struct ri_handle *entry = &ri_handles[i];
-    hid_mgr_lock();
-    if (hid_stub_owns(entry->stub, (struct hid *) entry->input)) {
-        hid_ri_handle_event(entry->input, &ri);
+    size_t i = ri_find(ri.header.hDevice);
+    if (i < ri_ndevs && ri.header.dwType == ri_handles[i].type) {
+        struct ri_handle *entry = &ri_handles[i];
+        hid_mgr_lock();
+        if (hid_stub_owns(entry->stub, (struct hid *) entry->input))
+            hid_ri_handle_event(entry->input, &ri);
+        hid_mgr_unlock();
     }
-    hid_mgr_unlock();
+
+    /* Anonymous keyboards can still drive GetAsyncKeyState. Never turn
+       this hint into a synthetic press or overwrite a Raw keyboard. */
+    if (ri.header.dwType == RIM_TYPEKEYBOARD) {
+        UINT vk = ri.data.keyboard.VKey;
+        hid_notify_key(vk);
+        if (vk == VK_SHIFT)
+            hid_notify_key(ri.data.keyboard.MakeCode == 0x36 ? VK_RSHIFT : VK_LSHIFT);
+        if (vk == VK_CONTROL)
+            hid_notify_key((ri.data.keyboard.Flags & RI_KEY_E0) ? VK_RCONTROL : VK_LCONTROL);
+        if (vk == VK_MENU)
+            hid_notify_key((ri.data.keyboard.Flags & RI_KEY_E0) ? VK_RMENU : VK_LMENU);
+    }
 }
 
 static bool ri_register(HWND target, DWORD flags)

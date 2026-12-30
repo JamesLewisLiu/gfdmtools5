@@ -1,7 +1,9 @@
 #include <math.h>
+#include <stdlib.h>
 #include <stdbool.h>
 
 #include "geninput/hid-mgr.h"
+#include "geninput/kbd-naive.h"
 #include "geninput/mapper.h"
 #include "geninput/midi.h"
 
@@ -65,6 +67,55 @@ static void
 light_mapping_send(struct light_mapping *lm, const struct mapper *m);
 
 struct mapper *mapper_inst;
+
+HANDLE __cdecl open_input_event(bool keyboard_fallback)
+{
+    /* Union of the GF/DM fallback keys. Keep this in sync with
+       gfdm_read_keys. No key state is inferred from a notification. */
+    static const uint8_t fallback[] = {
+        VK_F1, VK_F2, VK_F3, VK_F4, VK_RETURN, VK_LEFT, VK_RIGHT,
+        'A', 'S', 'Q', 'W', 'E', 'Z', 'X', 'C', 'V', 'B', 'N'};
+    struct mapper *m = mapper_inst;
+    if (!m || m->actions.nitems > SIZE_MAX / sizeof(struct hid_watch)
+            - m->nanalogs - lengthof(fallback))
+        return NULL;
+
+    size_t capacity = m->actions.nitems + m->nanalogs + lengthof(fallback);
+    struct hid_watch *bindings = calloc(capacity, sizeof(*bindings));
+    if (!bindings)
+        return NULL;
+
+    size_t n = 0;
+    hid_mgr_lock();
+    for (size_t i = 0; i < m->actions.nitems; ++i) {
+        const struct mapped_action *a =
+            &array_item(struct action_mapping, &m->actions, i)->src;
+        if (a->hid)
+            bindings[n++] = (struct hid_watch) {a->hid, a->control_no};
+    }
+    for (size_t i = 0; i < m->nanalogs; ++i) {
+        const struct mapped_analog *a = &m->analogs[i].src;
+        if (!a->hid)
+            continue;
+        /* Extra polls of a cached relative report could apply the same
+           delta more than once. Preserve the original cadence if any axis
+           is relative, offline or unknown. Never bind the mapper early. */
+        if (!hid_stub_control_absolute(a->hid, a->control_no)) {
+            hid_mgr_subscribe(bindings, 0);
+            hid_mgr_unlock();
+            return NULL;
+        }
+        bindings[n++] = (struct hid_watch) {a->hid, a->control_no};
+    }
+    if (keyboard_fallback) {
+        struct hid_stub *keyboard = hid_mgr_get_named_stub(KBD_NAIVE_DEV_NODE);
+        for (size_t i = 0; i < lengthof(fallback); ++i)
+            bindings[n++] = (struct hid_watch) {keyboard, fallback[i]};
+    }
+    HANDLE event = hid_mgr_subscribe(bindings, n);
+    hid_mgr_unlock();
+    return event;
+}
 
 void action_iter_get_mapping(action_iter_t iter, struct mapped_action *ma)
 {

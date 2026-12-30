@@ -101,6 +101,7 @@ void input_fini(void)
     io_thread_fini();
 
     mapper_impl_destroy(mapper_inst);
+    mapper_inst = NULL;
     hid_mgr_fini();
 
     log_info("Generic input subsystem has shut down");

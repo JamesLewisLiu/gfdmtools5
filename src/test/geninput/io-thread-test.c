@@ -13,7 +13,7 @@
 static HANDLE opening, release_open, fence;
 static OVERLAPPED marker, failed, packet;
 static uintptr_t active_key;
-static bool stall_open, fail_submit, fail_post;
+static bool stall_open, fail_submit, fail_post, unchanged;
 static unsigned int opens, closes, reports, warnings;
 static char warning[256];
 static __thread unsigned int lock_depth;
@@ -132,6 +132,7 @@ static bool usb_report(struct hid_fd *fd, OVERLAPPED *ovl, size_t bytes)
         SetLastError(ERROR_DEVICE_NOT_CONNECTED);
         return false;
     }
+    fd->input_changed = !unchanged;
     reports++;
     return true;
 }
@@ -204,8 +205,15 @@ static void check_hotplug(void)
     io_thread_add_device(path);
     sync_worker();
     uintptr_t old = active_key;
+    struct hid_watch *watch = malloc(sizeof(*watch));
+    assert(watch);
+    *watch = (struct hid_watch) {stub, 0};
+    hid_mgr_lock();
+    HANDLE wake = hid_mgr_subscribe(watch, 1);
+    hid_mgr_unlock();
+    assert(wake && WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
     send_packet(old, &packet);
-    assert(reports == 1);
+    assert(reports == 1 && WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
     /* Two duplicate arrivals can only trigger one recheck. */
     io_thread_add_device(path);
     io_thread_add_device(path);
@@ -213,11 +221,19 @@ static void check_hotplug(void)
     assert(warnings == 1 && opens == 3 && closes == 2 && active_key != old);
     assert(strstr(warning, "0000048f") && strstr(warning, "gamepad") &&
            strstr(warning, "VID_1234 PID_ABCD") && !strstr(warning, "SERIAL"));
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0); /* removed */
     send_packet(old, &failed);
     send_packet(old, &packet);
+    assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
     assert(warnings == 1 && reports == 1 && hid_stub_is_attached(stub));
     send_packet(active_key, &packet);
     assert(reports == 2);
+    assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0); /* reconnected */
+    unchanged = true; /* Output-only or a duplicate IN report */
+    send_packet(active_key, &packet);
+    assert(reports == 3 && WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    unchanged = false;
+    assert(CloseHandle(wake));
     fail_submit = true;
     send_packet(active_key, &packet);
     fail_submit = false;

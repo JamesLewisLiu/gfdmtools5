@@ -84,6 +84,8 @@ static NTSTATUS NTAPI test_get_usages(
 #include "geninput/hid-report-in.c"
 #undef HidP_GetUsagesEx
 #undef HidP_InitializeReportForID
+#undef LOG_MODULE
+#include "geninput/hid-meta-in.c"
 
 static void test_report_buttons(void)
 {
@@ -122,6 +124,17 @@ static void test_report_buttons(void)
     assert(hid_report_in_exchange(&report, &next, 2));
     assert(hid_report_in_get_bit(&report, NULL, 1, 0x90002, &value) && !value);
     assert(test_decodes == 8);
+    struct hid_meta_in meta = {.reports = &report, .nreports = 1, .reports_muxed = true};
+    bool changed = false;
+    next[0] = 3;
+    next[1] = 1;
+    assert(hid_meta_in_dispatch(&meta, &next, 2, &changed) && changed);
+    next[0] = 3;
+    next[1] = 1;
+    assert(hid_meta_in_dispatch(&meta, &next, 2, &changed) && !changed);
+    assert(hid_meta_in_dispatch(&meta, &next, 1, &changed) && changed);
+    next[0] = 2;
+    assert(!hid_meta_in_dispatch(&meta, &next, 2, &changed));
     hid_report_in_fini(&report);
     free(next);
     puts("PASS: HID report reuse, collections, failed decode and exchange");

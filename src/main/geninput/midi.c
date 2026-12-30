@@ -21,6 +21,7 @@
 
 struct midi_device {
     struct hid hid;
+    struct hid_stub *stub;
     struct midi_device *next;
     CRITICAL_SECTION lock;
     struct midi_state state;
@@ -151,6 +152,40 @@ static const struct hid_vtbl midi_vtbl = {
     midi_device_value,
     midi_device_light};
 
+static void midi_notify(struct midi_device *device, uint32_t message)
+{
+    unsigned int status = message & 255;
+    unsigned int key = (message >> 8) & 255;
+    unsigned int channel = status & 15;
+    unsigned int index = channel * MIDI_KEYS + key;
+    if (status == 0xff) {
+        hid_notify_control(device->stub, SIZE_MAX);
+        return;
+    }
+    if (key >= 128 || ((message >> 16) & 255) >= 128)
+        return;
+
+    switch (status & 0xf0) {
+    case 0x80:
+    case 0x90:
+        hid_notify_control(device->stub, index);
+        break;
+    case 0xb0:
+        if (key < 120) {
+            hid_notify_control(device->stub, MIDI_CC_BUTTON + index);
+            hid_notify_control(device->stub, MIDI_CC_VALUE + index);
+        } else if (key == 120 || key == 121 || key == 123) {
+            hid_notify_control(device->stub, SIZE_MAX);
+        }
+        break;
+    case 0xe0:
+        hid_notify_control(device->stub, MIDI_PITCH + channel);
+        break;
+    default:
+        break; /* Includes MIDI clock and active sensing. */
+    }
+}
+
 static void CALLBACK midi_receive(
     HMIDIIN handle,
     UINT type,
@@ -168,6 +203,7 @@ static void CALLBACK midi_receive(
     EnterCriticalSection(&device->lock);
     if (device->enabled) {
         midi_state_message(&device->state, (uint32_t) message);
+        midi_notify(device, (uint32_t) message);
     }
     LeaveCriticalSection(&device->lock);
 }
@@ -294,7 +330,8 @@ midi_find_or_create(const char *identity, const MIDIINCAPSW *caps)
         midi_state_reset(&device->state);
         device->next = midi_devices;
         midi_devices = device;
-        hid_stub_attach(hid_mgr_get_named_stub(identity), &device->hid);
+        device->stub = hid_mgr_get_named_stub(identity);
+        hid_stub_attach(device->stub, &device->hid);
     }
     hid_mgr_unlock();
     return device;
